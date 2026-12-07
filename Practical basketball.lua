@@ -1125,6 +1125,7 @@ end)
 -- milestones until a real physical bounce occurs.
 ------------------------------------------------------------------
 
+local Rebound = (function()
 local REBOUND_RING_SEGS = 12
 local REBOUND_INNER_SEGS = 8
 local REBOUND_ARC_SEGS = 12
@@ -2524,6 +2525,22 @@ if not reboundRenderConn then
     end)
 end
 
+return {
+    unload = function()
+        if reboundRenderConn then
+            pcall(function() reboundRenderConn:Disconnect() end)
+            reboundRenderConn = nil
+        end
+        destroyReboundDrawings()
+        cachedBallsFolder = nil
+        cachedBalls = {}
+        cachedHoops = {}
+        ballTrack = {}
+        trackedShotBalls = {}
+    end,
+}
+end)()
+
 Library:OnUnload(function()
     running = false
     Toggles.Green:Set(false)
@@ -2535,11 +2552,7 @@ Library:OnUnload(function()
         pcall(function() greenInputConn:Disconnect() end)
         greenInputConn = nil
     end
-    if reboundRenderConn then
-        pcall(function() reboundRenderConn:Disconnect() end)
-        reboundRenderConn = nil
-    end
-    destroyReboundDrawings()
+    Rebound.unload()
     clearBumpState()
     if bumpStealPressed then
         keyrelease(82)
@@ -2557,9 +2570,6 @@ Library:OnUnload(function()
     cachedLocalAtts = nil
     cachedChars = {}
     charCache = {}
-    cachedBalls = {}
-    ballTrack = {}
-    trackedShotBalls = {}
 end)
 
 EssentialsManager:SetLibrary(Library)
