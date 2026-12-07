@@ -262,21 +262,104 @@ local PING_MAX = 250
 local PING_MAX_OFFSET = 8
 
 local Players = game:GetService("Players")
+local Workspace = game.Workspace
 local LocalPlayer = Players.LocalPlayer
-local Characters = game.Workspace:WaitForChild("Characters")
+local LocalPlayerName = LocalPlayer.Name
+local Characters = Workspace:WaitForChild("Characters")
 
-local function liveChar()
-    return Characters:FindFirstChild(LocalPlayer.Name)
+-- Shared zero-closure accessors for hot-loop pcall calls (avoids per-frame GC churn)
+local function _getAttr(obj, name) return obj:GetAttribute(name) end
+local function _getPos(obj) return obj.Position end
+local function _getSize(obj) return obj.Size end
+local function _getVel(obj) return obj.AssemblyLinearVelocity end
+local function _getAddr(obj) return obj.Address end
+local function _getVal(obj) return obj.Value end
+local function _getIdx(obj, k) return obj[k] end
+local function _getGravity() return Workspace.Gravity end
+local function _removeDrawing(obj) obj:Remove() end
+
+local function readAttr(model, name)
+    if not model then return nil end
+    local ok, value = pcall(_getAttr, model, name)
+    if ok then return value end
+end
+
+local cachedLocalChar = nil
+local cachedLocalRoot = nil
+local cachedLocalAtts = nil
+local lastLocalCharAt = 0
+
+local function liveCharAndRoot(now)
+    now = now or tick()
+    if cachedLocalChar and cachedLocalRoot and (now - lastLocalCharAt < 0.25) then
+        return cachedLocalChar, cachedLocalRoot, cachedLocalAtts
+    end
+    lastLocalCharAt = now
+    local ch = Characters:FindFirstChild(LocalPlayerName)
+    if not ch then
+        cachedLocalChar = nil
+        cachedLocalRoot = nil
+        cachedLocalAtts = nil
+        return nil, nil, nil
+    end
+    if ch ~= cachedLocalChar or not cachedLocalRoot or not cachedLocalAtts then
+        cachedLocalChar = ch
+        cachedLocalRoot = ch:FindFirstChild("HumanoidRootPart")
+        cachedLocalAtts = ch:FindFirstChild("Attributes")
+    else
+        local okP = pcall(_getPos, cachedLocalRoot)
+        if not okP then
+            cachedLocalRoot = ch:FindFirstChild("HumanoidRootPart")
+            cachedLocalAtts = ch:FindFirstChild("Attributes")
+        end
+    end
+    return cachedLocalChar, cachedLocalRoot, cachedLocalAtts
+end
+
+local function liveChar(now)
+    local ch = liveCharAndRoot(now)
+    return ch
+end
+
+local cachedChars = {}
+local lastCharsScanAt = 0
+local charCache = {} -- [model] = { name, root, atts, checkedAt }
+
+local function getCachedCharacters(now)
+    if #cachedChars == 0 or now - lastCharsScanAt >= 0.50 then
+        lastCharsScanAt = now
+        cachedChars = Characters:GetChildren()
+    end
+    return cachedChars
+end
+
+local function getCharParts(model, now)
+    local entry = charCache[model]
+    if not entry then
+        entry = {
+            name = model.Name,
+            root = model:FindFirstChild("HumanoidRootPart"),
+            atts = model:FindFirstChild("Attributes"),
+            checkedAt = now,
+        }
+        charCache[model] = entry
+    elseif (not entry.root or not entry.atts) and (now - entry.checkedAt >= 0.50) then
+        entry.checkedAt = now
+        if not entry.root then entry.root = model:FindFirstChild("HumanoidRootPart") end
+        if not entry.atts then entry.atts = model:FindFirstChild("Attributes") end
+    end
+    return entry
 end
 
 local function wasdDirection()
     local forward = (iskeypressed(87) and 1 or 0) - (iskeypressed(83) and 1 or 0)
     local right = (iskeypressed(68) and 1 or 0) - (iskeypressed(65) and 1 or 0)
     if forward == 0 and right == 0 then return end
-    local camera = game.Workspace.CurrentCamera
+    local camera = Workspace.CurrentCamera
     if not camera then return end
-    local look = camera.CFrame.LookVector
-    local side = camera.CFrame.RightVector
+    local cf = camera.CFrame
+    local look = cf.LookVector
+    local side = cf.RightVector
     local direction = Vector3.new(look.X * forward + side.X * right, 0, look.Z * forward + side.Z * right)
     if direction.Magnitude <= 0 then return end
     return direction.Unit
@@ -287,19 +370,16 @@ local guardActive = false
 
 local function clearBoost()
     local proxy = boostProxy
+    if not proxy then return end
     boostProxy = nil
-    local current = game.Workspace:FindFirstChild("ProxyCharacter")
-    if not (proxy and current and proxy.Address == current.Address) then return end
+    local current = Workspace:FindFirstChild("ProxyCharacter")
+    if not (current and proxy.Address == current.Address) then return end
     local velocity = current.AssemblyLinearVelocity
     current.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
 end
 
 local function updateBoost()
-    if not isrbxactive() or guardActive then
-        clearBoost()
-        return
-    end
-    if not Toggles.Boost.Value then
+    if not Toggles.Boost.Value or not isrbxactive() or guardActive then
         clearBoost()
         return
     end
@@ -309,7 +389,7 @@ local function updateBoost()
         clearBoost()
         return
     end
-    local proxy = game.Workspace:FindFirstChild("ProxyCharacter")
+    local proxy = Workspace:FindFirstChild("ProxyCharacter")
     if not proxy then
         clearBoost()
         return
@@ -328,10 +408,10 @@ local meterKey = "y"
 
 local function readMeterY(offset)
     if offset == nil then return end
-    local ok, value = pcall(function() return offset[meterKey] end)
+    local ok, value = pcall(_getIdx, offset, meterKey)
     if ok and type(value) == "number" then return value end
     local alternate = (meterKey == "y") and "Y" or "y"
-    ok, value = pcall(function() return offset[alternate] end)
+    ok, value = pcall(_getIdx, offset, alternate)
     if ok and type(value) == "number" then
         meterKey = alternate
         return value
@@ -340,12 +420,14 @@ end
 
 -- The meter Billboards are always present on the character, so the
 -- charge value itself is the only thing worth reading per tick.
-local function ball()
-    local char = liveChar()
+local function ball(char, atts)
+    if not char then
+        char, _, atts = liveCharAndRoot()
+    end
     if not char then return end
-    local atts = char:FindFirstChild("Attributes")
-    if not (atts and atts:FindFirstChild("Basketball")) then return end
-    local y = readMeterY(char:GetAttribute("meterOffset"))
+    local a = atts or char:FindFirstChild("Attributes")
+    if not (a and a:FindFirstChild("Basketball")) then return end
+    local y = readMeterY(readAttr(char, "meterOffset"))
     if type(y) ~= "number" then return end
     return y
 end
@@ -375,32 +457,38 @@ local function guardHold(keyCode, want)
 end
 
 local function releaseGuardKeys()
+    if not next(guardOwned) then return end
     local owned = {}
     for keyCode in pairs(guardOwned) do owned[#owned + 1] = keyCode end
     for _, keyCode in ipairs(owned) do guardHold(keyCode, false) end
 end
 
 local function stopGuard()
+    if not guardActive and not next(guardOwned) then return end
     guardActive = false
     releaseGuardKeys()
 end
 
-local function guardTarget()
-    local char = liveChar()
-    local root = char and char:FindFirstChild("HumanoidRootPart")
+local function guardTarget(now)
+    local _, root = liveCharAndRoot(now)
     if not root then return end
     local closest
     local bestDistance
-    for _, model in ipairs(Characters:GetChildren()) do
-        if model.Name ~= LocalPlayer.Name then
-            local atts = model:FindFirstChild("Attributes")
-            local ball = atts and atts:FindFirstChild("Basketball")
-            local target = model:FindFirstChild("HumanoidRootPart")
-            if ball and target then
-                local current = (target.Position - root.Position).Magnitude
-                if not bestDistance or current < bestDistance then
-                    closest = target
-                    bestDistance = current
+    local chars = getCachedCharacters(now)
+    for i = 1, #chars do
+        local model = chars[i]
+        local entry = getCharParts(model, now)
+        if entry.name ~= LocalPlayerName and entry.atts and entry.root then
+            if entry.atts:FindFirstChild("Basketball") then
+                local okPos, tPos = pcall(_getPos, entry.root)
+                if okPos and tPos then
+                    local current = (tPos - root.Position).Magnitude
+                    if not bestDistance or current < bestDistance then
+                        closest = entry.root
+                        bestDistance = current
+                    end
+                else
+                    entry.root = nil
                 end
             end
         end
@@ -413,13 +501,14 @@ local function updateGuard()
         stopGuard()
         return
     end
-    local root, target = guardTarget()
+    local now = tick()
+    local root, target = guardTarget(now)
     if not (root and target) then
         stopGuard()
         return
     end
     guardActive = true
-    local camera = game.Workspace.CurrentCamera
+    local camera = Workspace.CurrentCamera
     if not camera then
         stopGuard()
         return
@@ -438,8 +527,9 @@ local function updateGuard()
         return
     end
     local unit = flat.Unit
-    local forward = camera.CFrame.LookVector
-    local right = camera.CFrame.RightVector
+    local cf = camera.CFrame
+    local forward = cf.LookVector
+    local right = cf.RightVector
     local flatForward = Vector3.new(forward.X, 0, forward.Z)
     local flatRight = Vector3.new(right.X, 0, right.Z)
     if flatForward.Magnitude <= 0 or flatRight.Magnitude <= 0 then
@@ -452,11 +542,6 @@ local function updateGuard()
     guardHold(83, ahead < -0.35)
     guardHold(68, side > 0.35)
     guardHold(65, side < -0.35)
-end
-
-local function readAttr(model, name)
-    local ok, value = pcall(function() return model:GetAttribute(name) end)
-    if ok then return value end
 end
 
 local BUMP_ACTION_PATTERNS = { "bumping", "pushing", "blowbypush", "pickingup" }
@@ -476,6 +561,7 @@ local bumpStealPressed = false
 local bumpArmedUntil = 0
 local bumpDetectedAt = 0
 local bumpTargetModel = nil
+local bumpTargetAtts = nil
 local bumpReason = nil
 local lastSeenAnim = {}
 local lastSeenContact = {}
@@ -489,9 +575,9 @@ local function matchesAny(str, patterns)
     return false
 end
 
-local function hasBall(char)
-    local atts = char and char:FindFirstChild("Attributes")
-    return atts and atts:FindFirstChild("Basketball") ~= nil
+local function hasBall(char, atts)
+    local a = atts or (char and char:FindFirstChild("Attributes"))
+    return a and a:FindFirstChild("Basketball") ~= nil
 end
 
 -- Returns the animation name only when BaseAnimation freshly changes to a bump animation.
@@ -513,43 +599,46 @@ local function freshBumpAnim(model)
     return nil
 end
 
-local function findClosestEnemyBallHandler(char, root, maxDist)
+local function findClosestEnemyBallHandler(char, root, maxDist, now)
     local myTeam = readAttr(char, "Team")
-    local bestDist, bestModel, bestRoot
-    for _, model in ipairs(Characters:GetChildren()) do
-        if model.Name ~= LocalPlayer.Name and hasBall(model) then
+    local bestDist, bestModel, bestRoot, bestAtts
+    local chars = getCachedCharacters(now)
+    for i = 1, #chars do
+        local model = chars[i]
+        local entry = getCharParts(model, now)
+        if entry.name ~= LocalPlayerName and hasBall(model, entry.atts) then
             local theirTeam = readAttr(model, "Team")
             local enemy = (myTeam == nil or myTeam == 0) or theirTeam ~= myTeam
-            if enemy then
-                local holderRoot = model:FindFirstChild("HumanoidRootPart")
-                if holderRoot then
-                    local okPos, hPos = pcall(function() return holderRoot.Position end)
-                    if okPos and hPos then
-                        local dy = math.abs(hPos.Y - root.Position.Y)
-                        if dy <= 4.5 then
-                            local dx = hPos.X - root.Position.X
-                            local dz = hPos.Z - root.Position.Z
-                            local dist = math.sqrt(dx * dx + dz * dz)
-                            if dist <= maxDist and (not bestDist or dist < bestDist) then
-                                bestDist, bestModel, bestRoot = dist, model, holderRoot
-                            end
+            if enemy and entry.root then
+                local okPos, hPos = pcall(_getPos, entry.root)
+                if okPos and hPos then
+                    local dy = math.abs(hPos.Y - root.Position.Y)
+                    if dy <= 4.5 then
+                        local dx = hPos.X - root.Position.X
+                        local dz = hPos.Z - root.Position.Z
+                        local dist = math.sqrt(dx * dx + dz * dz)
+                        if dist <= maxDist and (not bestDist or dist < bestDist) then
+                            bestDist, bestModel, bestRoot, bestAtts = dist, model, entry.root, entry.atts
                         end
                     end
+                else
+                    entry.root = nil
                 end
             end
         end
     end
-    return bestDist, bestModel, bestRoot
+    return bestDist, bestModel, bestRoot, bestAtts
 end
 
 local function clearBumpState()
     bumpArmedUntil = 0
     bumpDetectedAt = 0
     bumpTargetModel = nil
+    bumpTargetAtts = nil
     bumpReason = nil
 end
 
-local function detectBump(char, root, enemyDist, enemyModel, enemyRoot)
+local function detectBump(char, root, enemyDist, enemyModel, enemyRoot, holdingG)
     -- 1. Server bump signals on me (only when an enemy ball handler is nearby)
     local myAction = readAttr(char, "Action")
     if matchesAny(myAction, BUMP_ACTION_PATTERNS) then
@@ -587,7 +676,6 @@ local function detectBump(char, root, enemyDist, enemyModel, enemyRoot)
         local wasInRange = lastSeenContact[enemyModel] == true
         lastSeenContact[enemyModel] = inRange
         if inRange then
-            local holdingG = (readAttr(char, "HoldingG") == true) or iskeypressed(71)
             local toEnemy = Vector3.new(enemyRoot.Position.X - root.Position.X, 0, enemyRoot.Position.Z - root.Position.Z)
             local pushingIn = false
             local drivenIntoMe = false
@@ -597,7 +685,7 @@ local function detectBump(char, root, enemyDist, enemyModel, enemyRoot)
                 if input and input:Dot(toEnemyUnit) > 0.1 then
                     pushingIn = true
                 end
-                local okV, hVel = pcall(function() return enemyRoot.AssemblyLinearVelocity end)
+                local okV, hVel = pcall(_getVel, enemyRoot)
                 if okV and hVel then
                     local flatVel = Vector3.new(hVel.X, 0, hVel.Z)
                     if flatVel:Dot(-toEnemyUnit) > 2.0 then
@@ -621,32 +709,30 @@ local function updateBumpSteal()
         clearBumpState()
         return
     end
-    local char = liveChar()
-    local root = char and char:FindFirstChild("HumanoidRootPart")
-    if not root or hasBall(char) then
+    local now = tick()
+    local char, root, atts = liveCharAndRoot(now)
+    if not root or hasBall(char, atts) then
+        clearBumpState()
+        return
+    end
+
+    local holdingG = iskeypressed(71) or (readAttr(char, "HoldingG") == true)
+    if Toggles.BumpRequireGuard.Value and not holdingG then
+        freshBumpAnim(char)
         clearBumpState()
         return
     end
 
     -- Keep anim tracker synced even when unfocused or on cooldown
     local maxDetect = math.max(6.5, Options.BumpRange.Value + 1.5)
-    local enemyDist, enemyModel, enemyRoot = findClosestEnemyBallHandler(char, root, maxDetect)
+    local enemyDist, enemyModel, enemyRoot, enemyAtts = findClosestEnemyBallHandler(char, root, maxDetect, now)
     if not enemyModel then
         freshBumpAnim(char)
         clearBumpState()
         return
     end
 
-    local holdingG = (readAttr(char, "HoldingG") == true) or iskeypressed(71)
-    if Toggles.BumpRequireGuard.Value and not holdingG then
-        freshBumpAnim(char)
-        freshBumpAnim(enemyModel)
-        clearBumpState()
-        return
-    end
-
-    local now = tick()
-    local reason = detectBump(char, root, enemyDist, enemyModel, enemyRoot)
+    local reason = detectBump(char, root, enemyDist, enemyModel, enemyRoot, holdingG)
     if reason then
         if now > bumpArmedUntil or bumpTargetModel ~= enemyModel then
             bumpDetectedAt = now
@@ -656,12 +742,13 @@ local function updateBumpSteal()
             end
         end
         bumpTargetModel = enemyModel
+        bumpTargetAtts = enemyAtts
         bumpReason = reason
         bumpArmedUntil = now + 0.5
     end
 
     if now > bumpArmedUntil or not bumpTargetModel then return end
-    if not hasBall(bumpTargetModel) then
+    if not hasBall(bumpTargetModel, bumpTargetAtts) then
         clearBumpState()
         return
     end
@@ -703,7 +790,8 @@ local function updateBumpSteal()
 end
 
 local function pingMs()
-    local ok, v = pcall(GetPingValue or function() return 0 end)
+    if not GetPingValue then return 0 end
+    local ok, v = pcall(GetPingValue)
     if not (ok and type(v) == "number") then return 0 end
     return v
 end
@@ -723,29 +811,8 @@ local function releaseThreshold(p)
 end
 
 ------------------------------------------------------------------
--- Shot engine (Auto Green + Anti Contest)
---
--- The game's own input module shows shooting is tap-buffered: on the
--- key-down it waits ShootDelay and then fires `Shoot` with
--- `Shoot = IsKeyDown(key)`, and on key-up it fires the release. So a
--- synthetic key release is the correct hook.
---
--- This watcher is deliberately free of anything that scales with the
--- machine:
---   * presses are edge-triggered (InputBegan + poll fallback)
---   * a new press preempts a stale, never-started session
---   * an actively charging session is never restarted mid-shot
---   * every timeout is wall-clock, never a frame count
---   * losing window focus never aborts a charge in progress
---   * release extrapolates the sample by its measured velocity, so a
---     low-FPS laptop is not systematically late
---   * the parked bottom value cannot fire the shot instantly
+-- Shot engine (Auto Green)
 ------------------------------------------------------------------
-
-local function charAttribute(char, name)
-    local ok, value = pcall(function() return char:GetAttribute(name) end)
-    if ok then return value end
-end
 
 -- The hopstep uses the same E key and can briefly blip the meter, but
 -- the game leaves Action as Dribbling/Gathering for it. Only these
@@ -755,7 +822,7 @@ local SHOT_ACTIONS = { "shooting", "dunking", "layup", "clutch", "finish", "reve
 local function isShotAction()
     local char = liveChar()
     if not char then return false end
-    local action = charAttribute(char, "Action")
+    local action = readAttr(char, "Action")
     if type(action) ~= "string" then return false end
     local low = string.lower(action)
     for i = 1, #SHOT_ACTIONS do
@@ -838,11 +905,14 @@ local function beginSession(key)
     end
     if session then return end -- genuine shot already charging, or same press seen twice
     local now = tick()
+    local ch, _, atts = liveCharAndRoot(now)
     if Toggles.DebugGreen.Value then
         print(string.format("[Green] session start key=%d", key))
     end
     session = {
         key = key,
+        char = ch,
+        atts = atts,
         startedAt = now,
         released = false,
         moving = false,
@@ -870,7 +940,7 @@ local function stepSession()
     local elapsed = now - s.startedAt
     local sampleInterval = s.sampleAt and (now - s.sampleAt) or 0
     s.sampleAt = now
-    local y = ball()
+    local y = ball(s.char, s.atts)
 
     if y == nil then
         -- Wall clock, not frame count: a slow machine gets the same
@@ -993,13 +1063,14 @@ task.spawn(function()
         if running and session then
             stepSession()
         end
-        task.wait(session and 0.002 or 0.01)
+        task.wait(session and 0.002 or ((enabled or keyLocked[69] or keyLocked[32]) and 0.01 or 0.15))
     end
 end)
 
 -- Second press source. InputBegan is delivered on the input event
 -- itself, so a quick tap still registers when a frame hitch makes the
 -- 10 ms poll miss the rising edge.
+local greenInputConn
 pcall(function()
     local userInputService = game:GetService("UserInputService")
 
@@ -1010,7 +1081,7 @@ pcall(function()
         return tonumber(keyCode)
     end
 
-    userInputService.InputBegan:Connect(function(input)
+    greenInputConn = userInputService.InputBegan:Connect(function(input)
         local keyCode = keyCodeOf(input)
         if not keyCode then return end
         if keyCode ~= 69 and keyCode ~= 32 then return end
@@ -1027,21 +1098,21 @@ end)
 task.spawn(function()
     while running do
         updateBoost()
-        task.wait(0.1)
+        task.wait(Toggles.Boost.Value and 0.08 or 0.25)
     end
 end)
 
 task.spawn(function()
     while running do
         updateGuard()
-        task.wait(0.1)
+        task.wait(Toggles.AutoGuard.Value and 0.08 or 0.25)
     end
 end)
 
 task.spawn(function()
     while running do
         updateBumpSteal()
-        task.wait(0.02)
+        task.wait(Toggles.AutoBumpSteal.Value and 0.03 or 0.20)
     end
 end)
 
@@ -1054,8 +1125,8 @@ end)
 -- milestones until a real physical bounce occurs.
 ------------------------------------------------------------------
 
-local REBOUND_RING_SEGS = 16
-local REBOUND_INNER_SEGS = 10
+local REBOUND_RING_SEGS = 12
+local REBOUND_INNER_SEGS = 8
 local REBOUND_ARC_SEGS = 12
 local BALL_RADIUS = 0.7
 local GROUND_OFFSET_FROM_HRP = 3.80
@@ -1103,6 +1174,14 @@ end
 local RING_OUTER_UNIT = buildRingUnit(REBOUND_RING_SEGS)
 local RING_INNER_UNIT = buildRingUnit(REBOUND_INNER_SEGS)
 
+-- Reusable scratch buffers and Drawing diff state (avoids per-frame GC allocations & Drawing bridge writes)
+local ringPts = {}
+local ringVis = {}
+local activeBouncesBuf = {}
+local heldKeysCache = {}
+local validSetBuf = {}
+local arcLineVisible = {}
+
 local reboundOuterLines = {}
 local reboundInnerLines = {}
 local reboundArcLines = {}
@@ -1110,11 +1189,32 @@ local reboundCenterDot = nil
 local reboundBounceDot = nil
 local reboundLabel = nil
 local reboundDrawingsReady = false
+local reboundDrawingsVisible = false
+
+local lastOuterColor = nil
+local lastInnerColor = nil
+local lastCenterColor = nil
+local lastBounceColor = nil
+local lastLabelColor = nil
+local lastLabelText = nil
+
 local reboundFloorY = nil
 local trackedShotBalls = {} -- [ballKey] = expireTick
-local ballTrack = {}        -- [ballKey] = { samples, lastSampleAt, lastPos, lastPosAt, segId, bounceCount, lastBounceY, fit, outlierCount, estSpeed, estVy }
+local ballTrack = {}        -- [ballKey] = { samples, lastSampleAt, lastPos, lastPosAt, segId, bounceCount, lastBounceY, fit, outlierCount, estSpeed, estVy, lastAttrAt, midShot, putback, hitBoard }
 local cachedHoops = {}
 local lastHoopScanAt = 0
+local cachedGravity = DEFAULT_GRAVITY
+local lastGravityAt = 0
+local cachedBallsFolder = nil
+local cachedBalls = {}      -- { { part = b, key = key, lastScanPos = nil }, ... }
+local lastBallListAt = 0
+local lastBallsFolderAt = 0
+local cachedHeldAt = 0
+local lastIdleScanAt = 0
+local lastActivePollAt = 0
+local lastFullBallScanAt = 0
+local lastRenderAt = 0
+local lastHygieneAt = 0
 local lastReboundDebugAt = 0
 
 local reboundSmooth = {
@@ -1180,6 +1280,7 @@ local function ensureReboundDrawings()
         local line = makeLine(2, 1)
         if not line then return false end
         reboundArcLines[i] = line
+        arcLineVisible[i] = false
     end
 
     local okC, dot = pcall(Drawing.new, "Circle")
@@ -1223,19 +1324,25 @@ end
 
 local function hideReboundDrawings()
     resetReboundSmooth()
-    if not reboundDrawingsReady then return end
+    if not reboundDrawingsReady or not reboundDrawingsVisible then return end
     for i = 1, #reboundOuterLines do reboundOuterLines[i].Visible = false end
     for i = 1, #reboundInnerLines do reboundInnerLines[i].Visible = false end
-    for i = 1, #reboundArcLines do reboundArcLines[i].Visible = false end
+    for i = 1, REBOUND_ARC_SEGS do
+        if arcLineVisible[i] then
+            reboundArcLines[i].Visible = false
+            arcLineVisible[i] = false
+        end
+    end
     if reboundCenterDot then reboundCenterDot.Visible = false end
     if reboundBounceDot then reboundBounceDot.Visible = false end
     if reboundLabel then reboundLabel.Visible = false end
+    reboundDrawingsVisible = false
 end
 
 local function destroyReboundDrawings()
     local function removeList(list)
         for i = 1, #list do
-            pcall(function() list[i]:Remove() end)
+            pcall(_removeDrawing, list[i])
             list[i] = nil
         end
     end
@@ -1243,25 +1350,37 @@ local function destroyReboundDrawings()
     removeList(reboundInnerLines)
     removeList(reboundArcLines)
     if reboundCenterDot then
-        pcall(function() reboundCenterDot:Remove() end)
+        pcall(_removeDrawing, reboundCenterDot)
         reboundCenterDot = nil
     end
     if reboundBounceDot then
-        pcall(function() reboundBounceDot:Remove() end)
+        pcall(_removeDrawing, reboundBounceDot)
         reboundBounceDot = nil
     end
     if reboundLabel then
-        pcall(function() reboundLabel:Remove() end)
+        pcall(_removeDrawing, reboundLabel)
         reboundLabel = nil
     end
     resetReboundSmooth()
     reboundDrawingsReady = false
+    reboundDrawingsVisible = false
+    lastOuterColor = nil
+    lastInnerColor = nil
+    lastCenterColor = nil
+    lastBounceColor = nil
+    lastLabelColor = nil
+    lastLabelText = nil
+    for i = 1, REBOUND_ARC_SEGS do arcLineVisible[i] = false end
 end
 
-local function getGravity()
-    local ok, g = pcall(function() return game.Workspace.Gravity end)
-    if ok and type(g) == "number" and g > 1 then return g end
-    return DEFAULT_GRAVITY
+local function getGravity(now)
+    if now - lastGravityAt < 5.0 then return cachedGravity end
+    lastGravityAt = now
+    local ok, g = pcall(_getGravity)
+    if ok and type(g) == "number" and g > 1 then
+        cachedGravity = g
+    end
+    return cachedGravity
 end
 
 local function makePlaneData(partPos, partSize, normal, uAxis, rest, tan)
@@ -1283,7 +1402,7 @@ local function refreshHoops(now)
     if now - lastHoopScanAt < ttl then return cachedHoops end
     lastHoopScanAt = now
     local list = {}
-    local hoops = game.Workspace:FindFirstChild("Hoops")
+    local hoops = Workspace:FindFirstChild("Hoops")
     if hoops then
         for i, hoop in ipairs(hoops:GetChildren()) do
             local bb = hoop:FindFirstChild("Backboard")
@@ -1291,9 +1410,9 @@ local function refreshHoops(now)
             local cushion = bb and bb:FindFirstChild("Cushion")
             local goal = hoop:FindFirstChild("Goal")
             if base and goal then
-                local okP, bPos = pcall(function() return base.Position end)
-                local okS, bSize = pcall(function() return base.Size end)
-                local okG, gPos = pcall(function() return goal.Position end)
+                local okP, bPos = pcall(_getPos, base)
+                local okS, bSize = pcall(_getSize, base)
+                local okG, gPos = pcall(_getPos, goal)
                 if okP and bPos and okS and bSize and okG and gPos then
                     local toGoal = Vector3.new(gPos.X - bPos.X, 0, gPos.Z - bPos.Z)
                     if toGoal.Magnitude > 0.1 then
@@ -1302,8 +1421,8 @@ local function refreshHoops(now)
 
                         local cushionData = nil
                         if cushion then
-                            local okCP, cPos = pcall(function() return cushion.Position end)
-                            local okCS, cSize = pcall(function() return cushion.Size end)
+                            local okCP, cPos = pcall(_getPos, cushion)
+                            local okCS, cSize = pcall(_getSize, cushion)
                             if okCP and cPos and okCS and cSize then
                                 cushionData = makePlaneData(cPos, cSize, normal, uAxis, CUSHION_RESTITUTION, CUSHION_TANGENTIAL)
                             end
@@ -1321,8 +1440,8 @@ local function refreshHoops(now)
                         local rimRadius = DEFAULT_RIM_RADIUS
                         local rimTube = DEFAULT_RIM_TUBE
                         if rimPart then
-                            local okRP, rPos = pcall(function() return rimPart.Position end)
-                            local okRS, rSize = pcall(function() return rimPart.Size end)
+                            local okRP, rPos = pcall(_getPos, rimPart)
+                            local okRS, rSize = pcall(_getSize, rimPart)
                             if okRP and rPos then
                                 rimCenter = rPos
                             end
@@ -1349,6 +1468,102 @@ local function refreshHoops(now)
     end
     cachedHoops = list
     return cachedHoops
+end
+
+local function refreshBallList(now)
+    if not cachedBallsFolder or (now - lastBallsFolderAt >= 5.0) then
+        lastBallsFolderAt = now
+        cachedBallsFolder = Workspace:FindFirstChild("Basketballs")
+    end
+    if not cachedBallsFolder then
+        if #cachedBalls > 0 then cachedBalls = {} end
+        return cachedBalls
+    end
+    if #cachedBalls > 0 and (now - lastBallListAt < 1.5) then
+        return cachedBalls
+    end
+    lastBallListAt = now
+
+    local oldPosByKey = validSetBuf
+    for k in pairs(oldPosByKey) do oldPosByKey[k] = nil end
+    for i = 1, #cachedBalls do
+        local rec = cachedBalls[i]
+        if rec.lastScanPos then
+            oldPosByKey[rec.key] = rec.lastScanPos
+        end
+    end
+
+    local list = {}
+    local children = cachedBallsFolder:GetChildren()
+    for i = 1, #children do
+        local b = children[i]
+        local okA, addr = pcall(_getAddr, b)
+        local key = (okA and addr) or b
+        list[i] = {
+            part = b,
+            key = key,
+            lastScanPos = oldPosByKey[key],
+        }
+    end
+    for k in pairs(oldPosByKey) do oldPosByKey[k] = nil end
+    cachedBalls = list
+    return cachedBalls
+end
+
+local function refreshHeldKeys(now)
+    if now - cachedHeldAt < 0.06 then return heldKeysCache end
+    cachedHeldAt = now
+    for k in pairs(heldKeysCache) do heldKeysCache[k] = nil end
+    local chars = getCachedCharacters(now)
+    for i = 1, #chars do
+        local entry = getCharParts(chars[i], now)
+        local holder = entry.atts and entry.atts:FindFirstChild("Basketball")
+        if holder then
+            local ok, ballPart = pcall(_getVal, holder)
+            if ok and ballPart then
+                local okA, addr = pcall(_getAddr, ballPart)
+                local key = (okA and addr) or ballPart
+                heldKeysCache[key] = true
+            end
+        end
+    end
+    return heldKeysCache
+end
+
+local function pruneCaches(now)
+    if now - lastHygieneAt < 10.0 then return end
+    lastHygieneAt = now
+
+    for k, exp in pairs(trackedShotBalls) do
+        if now > exp then
+            trackedShotBalls[k] = nil
+        end
+    end
+
+    for k in pairs(validSetBuf) do validSetBuf[k] = nil end
+    for i = 1, #cachedBalls do
+        validSetBuf[cachedBalls[i].key] = true
+    end
+    for k in pairs(ballTrack) do
+        if not validSetBuf[k] then
+            ballTrack[k] = nil
+        end
+    end
+
+    for k in pairs(validSetBuf) do validSetBuf[k] = nil end
+    for i = 1, #cachedChars do
+        validSetBuf[cachedChars[i]] = true
+    end
+    for m in pairs(charCache) do
+        if not validSetBuf[m] then charCache[m] = nil end
+    end
+    for m in pairs(lastSeenAnim) do
+        if not validSetBuf[m] then lastSeenAnim[m] = nil end
+    end
+    for m in pairs(lastSeenContact) do
+        if not validSetBuf[m] then lastSeenContact[m] = nil end
+    end
+    for k in pairs(validSetBuf) do validSetBuf[k] = nil end
 end
 
 local function solveFloorTime(y0, vy, floorY, g)
@@ -1519,24 +1734,22 @@ local function predictTrajectory(pos, vel, floorY, g, now)
     return landPos, totalT + tAfter, bounces
 end
 
-local function drawRing3D(lines, unitPts, centerPos, radius, color)
+local function drawRing3D(lines, unitPts, centerPos, radius, color, writeColor)
     local segs = #lines
-    local pts = {}
-    local vis = {}
     for i = 1, segs do
         local u = unitPts[i]
         local world = Vector3.new(centerPos.X + u.c * radius, centerPos.Y, centerPos.Z + u.s * radius)
         local screen, onScreen = WorldToScreen(world)
-        pts[i] = screen
-        vis[i] = onScreen and screen ~= nil
+        ringPts[i] = screen
+        ringVis[i] = onScreen and screen ~= nil
     end
     for i = 1, segs do
         local j = (i % segs) + 1
         local line = lines[i]
-        if vis[i] and vis[j] then
-            line.From = pts[i]
-            line.To = pts[j]
-            line.Color = color
+        if writeColor then line.Color = color end
+        if ringVis[i] and ringVis[j] then
+            line.From = ringPts[i]
+            line.To = ringPts[j]
             line.Visible = true
         else
             line.Visible = false
@@ -1545,7 +1758,17 @@ local function drawRing3D(lines, unitPts, centerPos, radius, color)
 end
 
 local function drawArcSegment(lines, startIdx, count, p0, p1, duration, g, color)
-    if count <= 0 or duration <= 0.01 then return end
+    if count <= 0 then return end
+    if duration <= 0.01 then
+        for k = 1, count do
+            local idx = startIdx + k - 1
+            if arcLineVisible[idx] then
+                lines[idx].Visible = false
+                arcLineVisible[idx] = false
+            end
+        end
+        return
+    end
     local vyFit = (p1.Y - p0.Y + 0.5 * g * duration * duration) / duration
     local prevScreen, prevVis = WorldToScreen(p0)
     for k = 1, count do
@@ -1557,36 +1780,24 @@ local function drawArcSegment(lines, startIdx, count, p0, p1, duration, g, color
             p0.Z + (p1.Z - p0.Z) * u
         )
         local curScreen, curVis = WorldToScreen(p)
-        local line = lines[startIdx + k - 1]
+        local idx = startIdx + k - 1
+        local line = lines[idx]
         if line then
             if prevVis and prevScreen and curVis and curScreen then
                 line.From = prevScreen
                 line.To = curScreen
                 line.Color = color
-                line.Visible = true
-            else
+                if not arcLineVisible[idx] then
+                    line.Visible = true
+                    arcLineVisible[idx] = true
+                end
+            elseif arcLineVisible[idx] then
                 line.Visible = false
+                arcLineVisible[idx] = false
             end
         end
         prevScreen, prevVis = curScreen, curVis
     end
-end
-
-local function collectHeldBallKeys()
-    local held = {}
-    for _, model in ipairs(Characters:GetChildren()) do
-        local atts = model:FindFirstChild("Attributes")
-        local holder = atts and atts:FindFirstChild("Basketball")
-        if holder then
-            local ok, ballPart = pcall(function() return holder.Value end)
-            if ok and ballPart then
-                local okA, addr = pcall(function() return ballPart.Address end)
-                local key = (okA and addr) or ballPart
-                held[key] = true
-            end
-        end
-    end
-    return held
 end
 
 -- Evaluates position and velocity along a fitted parabola at wall-clock time t
@@ -1679,7 +1890,8 @@ local function fitParabolaOLS(samples, g)
 end
 
 -- Pure-position tracker: never reads noisy client AssemblyLinearVelocity,
--- detects real bounces from >= 0.50-stud parabola residuals across 2 samples.
+-- detects real bounces from >= 0.50-stud parabola residuals across 2 samples,
+-- and stops refitting OLS once Stage 3 is cleanly locked.
 local function updateBallSegment(key, pos, now, g)
     local st = ballTrack[key]
     if not st then
@@ -1695,6 +1907,10 @@ local function updateBallSegment(key, pos, now, g)
             outlierCount = 0,
             estSpeed = 0,
             estVy = 0,
+            lastAttrAt = nil,
+            midShot = false,
+            putback = false,
+            hitBoard = false,
         }
         ballTrack[key] = st
         return st
@@ -1725,34 +1941,41 @@ local function updateBallSegment(key, pos, now, g)
                 st.outlierCount = 0
             end
 
-            local samples = st.samples
-            samples[#samples + 1] = { t = now, pos = pos }
-            if #samples > MAX_SEG_SAMPLES then
-                table.remove(samples, 1)
-            end
-
-            if #samples >= MIN_FIT_SAMPLES then
-                local fit = fitParabolaOLS(samples, g)
-                if fit then
-                    st.fit = fit
-                    local _, fVel = evalParabola(fit, now, g)
-                    st.estSpeed = fVel.Magnitude
-                    st.estVy = fVel.Y
+            local lockedStage3 = (st.fit ~= nil and st.fit.span >= STAGE3_SPAN and st.fit.rms <= 0.25)
+            if not lockedStage3 then
+                local samples = st.samples
+                samples[#samples + 1] = { t = now, pos = pos }
+                if #samples > MAX_SEG_SAMPLES then
+                    table.remove(samples, 1)
                 end
-            end
 
-            if not st.fit and #samples >= 2 then
-                local first = samples[1]
-                local newest = samples[#samples]
-                local span = newest.t - first.t
-                if span >= 0.035 then
-                    local dp = newest.pos - first.pos
-                    local vx = dp.X / span
-                    local vz = dp.Z / span
-                    local vy = (dp.Y / span) + 0.5 * g * span
-                    st.estSpeed = math.sqrt(vx * vx + vy * vy + vz * vz)
-                    st.estVy = vy
+                if #samples >= MIN_FIT_SAMPLES then
+                    local fit = fitParabolaOLS(samples, g)
+                    if fit then
+                        st.fit = fit
+                        local _, fVel = evalParabola(fit, now, g)
+                        st.estSpeed = fVel.Magnitude
+                        st.estVy = fVel.Y
+                    end
                 end
+
+                if not st.fit and #samples >= 2 then
+                    local first = samples[1]
+                    local newest = samples[#samples]
+                    local span = newest.t - first.t
+                    if span >= 0.035 then
+                        local dp = newest.pos - first.pos
+                        local vx = dp.X / span
+                        local vz = dp.Z / span
+                        local vy = (dp.Y / span) + 0.5 * g * span
+                        st.estSpeed = math.sqrt(vx * vx + vy * vy + vz * vz)
+                        st.estVy = vy
+                    end
+                end
+            else
+                local _, fVel = evalParabola(st.fit, now, g)
+                st.estSpeed = fVel.Magnitude
+                st.estVy = fVel.Y
             end
         end
     elseif now - st.lastPosAt > BALL_STALE_SEC then
@@ -1768,71 +1991,97 @@ local function updateBallSegment(key, pos, now, g)
     return st
 end
 
-local function findActiveReboundBall(root, floorY, maxDist, g)
-    local folder = game.Workspace:FindFirstChild("Basketballs")
-    if not folder then return nil end
+local function findActiveReboundBall(root, floorY, maxDist, g, now)
+    local balls = refreshBallList(now)
+    if #balls == 0 then return nil end
 
-    local held = collectHeldBallKeys()
-    local now = tick()
+    local held = refreshHeldKeys(now)
+    local activeKey = reboundSmooth.key
+    local scanOthers = (not activeKey) or (now - lastFullBallScanAt >= 0.10)
+    if scanOthers then
+        lastFullBallScanAt = now
+    end
+
+    local rootPos = root.Position
     local bestBall, bestPos, bestTrack, bestDist, bestIsShot, bestKey
 
-    for _, b in ipairs(folder:GetChildren()) do
-        local okAddr, addr = pcall(function() return b.Address end)
-        local key = (okAddr and addr) or b
+    for i = 1, #balls do
+        local rec = balls[i]
+        local b = rec.part
+        local key = rec.key
+        local isCurActive = (activeKey == key)
+
         if held[key] then
             trackedShotBalls[key] = nil
             ballTrack[key] = nil
-        else
-            local okP, pos = pcall(function() return b.Position end)
+            rec.lastScanPos = nil
+        elseif isCurActive or scanOthers then
+            local okP, pos = pcall(_getPos, b)
             if okP and pos then
-                local dx = pos.X - root.Position.X
-                local dz = pos.Z - root.Position.Z
+                local dx = pos.X - rootPos.X
+                local dz = pos.Z - rootPos.Z
                 local dist = math.sqrt(dx * dx + dz * dz)
                 if dist <= maxDist then
-                    local midShot = readAttr(b, "MidShot") == true
-                    local putback = readAttr(b, "Putback") == true
-                    local hitBoard = readAttr(b, "HitBackboard") == true
-                    local st = updateBallSegment(key, pos, now, g)
-
-                    local speed = st.estSpeed
-                    local vy = st.estVy
-                    if st.fit then
-                        local _, fVel = evalParabola(st.fit, now, g)
-                        speed = fVel.Magnitude
-                        vy = fVel.Y
-                    end
-
+                    local stPrev = ballTrack[key]
+                    local prevPos = (stPrev and stPrev.lastPos) or rec.lastScanPos
+                    rec.lastScanPos = pos
                     local heightAboveFloor = pos.Y - floorY
-                    local movingAir = (speed > 1.5) and (heightAboveFloor > 1.2 or vy > 3.5 or midShot)
-                    local postBounceWait = (reboundSmooth.key == key) and (not st.fit) and (now - st.lastPosAt <= 0.15) and (heightAboveFloor > 1.0)
+                    local movedSmall = prevPos and ((pos - prevPos).Magnitude <= 0.03) or false
 
-                    if movingAir or postBounceWait then
-                        local highArc = heightAboveFloor >= 6.0
-                        if (midShot and (speed > 0.5 or heightAboveFloor > 1.2))
-                            or ((putback or hitBoard or highArc) and speed > 1.5) then
-                            trackedShotBalls[key] = now + 4.0
-                        end
-
-                        local latched = trackedShotBalls[key] and now <= trackedShotBalls[key]
-                        if latched then
-                            local score = dist
-                            if reboundSmooth.key == key then
-                                score = score - 40
-                            end
-                            if not bestDist or score < bestDist then
-                                bestBall = b
-                                bestPos = pos
-                                bestTrack = st
-                                bestDist = score
-                                local bouncedHigh = (st.bounceCount >= 1 and st.lastBounceY > floorY + 5.0)
-                                bestIsShot = midShot and not putback and not hitBoard and not bouncedHigh
-                                bestKey = key
-                            end
-                        end
-                    elseif trackedShotBalls[key] and speed <= 1.2 and heightAboveFloor <= 1.15 and now - st.lastPosAt > 0.12 then
+                    -- Resting floor balls skip GetAttribute and OLS entirely
+                    if not isCurActive and movedSmall and heightAboveFloor <= 1.15 then
                         trackedShotBalls[key] = nil
+                    else
+                        local st = updateBallSegment(key, pos, now, g)
+                        if not st.lastAttrAt or (now - st.lastAttrAt >= 0.05) then
+                            st.lastAttrAt = now
+                            st.midShot = readAttr(b, "MidShot") == true
+                            st.putback = readAttr(b, "Putback") == true
+                            st.hitBoard = readAttr(b, "HitBackboard") == true
+                        end
+                        local midShot = st.midShot
+                        local putback = st.putback
+                        local hitBoard = st.hitBoard
+
+                        local speed = st.estSpeed
+                        local vy = st.estVy
+                        if st.fit then
+                            local _, fVel = evalParabola(st.fit, now, g)
+                            speed = fVel.Magnitude
+                            vy = fVel.Y
+                        end
+
+                        local movingAir = (speed > 1.5) and (heightAboveFloor > 1.2 or vy > 3.5 or midShot)
+                        local postBounceWait = isCurActive and (not st.fit) and (now - st.lastPosAt <= 0.15) and (heightAboveFloor > 1.0)
+
+                        if movingAir or postBounceWait then
+                            local highArc = heightAboveFloor >= 6.0
+                            if (midShot and (speed > 0.5 or heightAboveFloor > 1.2))
+                                or ((putback or hitBoard or highArc) and speed > 1.5) then
+                                trackedShotBalls[key] = now + 4.0
+                            end
+
+                            local latched = trackedShotBalls[key] and now <= trackedShotBalls[key]
+                            if latched then
+                                local score = isCurActive and (dist - 40) or dist
+                                if not bestDist or score < bestDist then
+                                    bestBall = b
+                                    bestPos = pos
+                                    bestTrack = st
+                                    bestDist = score
+                                    local bouncedHigh = (st.bounceCount >= 1 and st.lastBounceY > floorY + 5.0)
+                                    bestIsShot = midShot and not putback and not hitBoard and not bouncedHigh
+                                    bestKey = key
+                                end
+                            end
+                        elseif trackedShotBalls[key] and speed <= 1.2 and heightAboveFloor <= 1.15 and now - st.lastPosAt > 0.12 then
+                            trackedShotBalls[key] = nil
+                        end
                     end
                 end
+            else
+                -- Ball list may be stale if a part was removed; allow refresh next interval
+                rec.lastScanPos = nil
             end
         end
     end
@@ -1878,49 +2127,72 @@ local function buildAbsBounces(rawBounces, now)
 end
 
 local function renderReboundOverlay(drawBallPos, landPos, bounces, landAtTick, mode, now, g)
+    reboundDrawingsVisible = true
     local tLand = math.max(0.02, landAtTick - now)
     local color, tag = modeColorAndTag(mode)
     local ringRadius = Options.ReboundRingRadius.Value
 
-    -- 1. Outer 3D landing ring on court floor
-    drawRing3D(reboundOuterLines, RING_OUTER_UNIT, landPos, ringRadius, color)
+    -- 1. Outer 3D landing ring on court floor (write Color only when changed)
+    local writeOuterColor = (lastOuterColor ~= color)
+    drawRing3D(reboundOuterLines, RING_OUTER_UNIT, landPos, ringRadius, color, writeOuterColor)
+    if writeOuterColor then lastOuterColor = color end
 
     -- 2. Shrinking inner 3D timing ring
     local frac = math.max(0.12, math.min(1.0, tLand / 1.4))
-    drawRing3D(reboundInnerLines, RING_INNER_UNIT, landPos, ringRadius * frac, color)
+    local writeInnerColor = (lastInnerColor ~= color)
+    drawRing3D(reboundInnerLines, RING_INNER_UNIT, landPos, ringRadius * frac, color, writeInnerColor)
+    if writeInnerColor then lastInnerColor = color end
 
     -- 3. Center dot at landing spot
     if reboundCenterDot then
         local cScreen, cVis = WorldToScreen(landPos)
         if cVis and cScreen then
             reboundCenterDot.Position = cScreen
-            reboundCenterDot.Color = color
+            if lastCenterColor ~= color then
+                reboundCenterDot.Color = color
+                lastCenterColor = color
+            end
             reboundCenterDot.Visible = true
         else
             reboundCenterDot.Visible = false
         end
     end
 
-    -- Collect active upcoming bounce points from wall-clock timestamps
-    local activeBounces = {}
+    -- Collect active upcoming bounce points from wall-clock timestamps into preallocated buffer
+    local activeCount = 0
     if bounces then
         for i = 1, #bounces do
             local b = bounces[i]
             local bt = b.hitAtTick and (b.hitAtTick - now) or 0
             if bt > 0.03 and bt < tLand - 0.03 then
-                activeBounces[#activeBounces + 1] = { pos = b.pos, t = bt, kind = b.kind }
+                activeCount = activeCount + 1
+                local slot = activeBouncesBuf[activeCount]
+                if not slot then
+                    slot = {}
+                    activeBouncesBuf[activeCount] = slot
+                end
+                slot.pos = b.pos
+                slot.t = bt
+                slot.kind = b.kind
             end
         end
+    end
+    for i = activeCount + 1, #activeBouncesBuf do
+        activeBouncesBuf[i] = nil
     end
 
     -- 4. First bounce impact marker (on backboard or rim)
     if reboundBounceDot then
-        local b1 = activeBounces[1]
-        if b1 then
+        if activeCount >= 1 then
+            local b1 = activeBouncesBuf[1]
             local bScreen, bVis = WorldToScreen(b1.pos)
             if bVis and bScreen then
                 reboundBounceDot.Position = bScreen
-                reboundBounceDot.Color = (b1.kind == "rim") and COLOR_RIM or COLOR_BANK
+                local bColor = (b1.kind == "rim") and COLOR_RIM or COLOR_BANK
+                if lastBounceColor ~= bColor then
+                    reboundBounceDot.Color = bColor
+                    lastBounceColor = bColor
+                end
                 reboundBounceDot.Visible = true
             else
                 reboundBounceDot.Visible = false
@@ -1930,34 +2202,46 @@ local function renderReboundOverlay(drawBallPos, landPos, bounces, landAtTick, m
         end
     end
 
-    -- 5. Smooth 3D multi-segment parabolic flight arc
-    for i = 1, #reboundArcLines do
-        reboundArcLines[i].Visible = false
-    end
-    if Toggles.ReboundArc.Value and drawBallPos then
-        if #activeBounces >= 2 then
-            local b1 = activeBounces[1]
-            local b2 = activeBounces[2]
+    -- 5. Smooth 3D multi-segment parabolic flight arc (diff-based visibility)
+    local arcEnabled = Toggles.ReboundArc.Value and drawBallPos ~= nil
+    if arcEnabled then
+        if activeCount >= 2 then
+            local b1 = activeBouncesBuf[1]
+            local b2 = activeBouncesBuf[2]
             local b1Color = (b1.kind == "rim") and COLOR_RIM or COLOR_BANK
             drawArcSegment(reboundArcLines, 1, 4, drawBallPos, b1.pos, b1.t, g, COLOR_SHOT)
             drawArcSegment(reboundArcLines, 5, 4, b1.pos, b2.pos, b2.t - b1.t, g, b1Color)
             drawArcSegment(reboundArcLines, 9, 4, b2.pos, landPos, tLand - b2.t, g, color)
-        elseif #activeBounces == 1 then
-            local b1 = activeBounces[1]
+        elseif activeCount == 1 then
+            local b1 = activeBouncesBuf[1]
             drawArcSegment(reboundArcLines, 1, 6, drawBallPos, b1.pos, b1.t, g, COLOR_SHOT)
             drawArcSegment(reboundArcLines, 7, 6, b1.pos, landPos, tLand - b1.t, g, color)
         else
             drawArcSegment(reboundArcLines, 1, REBOUND_ARC_SEGS, drawBallPos, landPos, tLand, g, color)
         end
+    else
+        for i = 1, REBOUND_ARC_SEGS do
+            if arcLineVisible[i] then
+                reboundArcLines[i].Visible = false
+                arcLineVisible[i] = false
+            end
+        end
     end
 
-    -- 6. Landing countdown label
+    -- 6. Landing countdown label (write Text/Color only when changed)
     if reboundLabel then
         local lScreen, lVis = WorldToScreen(Vector3.new(landPos.X, landPos.Y + 0.45, landPos.Z))
         if lVis and lScreen then
             reboundLabel.Position = lScreen
-            reboundLabel.Color = color
-            reboundLabel.Text = string.format("%s  %.1fs", tag, tLand)
+            if lastLabelColor ~= color then
+                reboundLabel.Color = color
+                lastLabelColor = color
+            end
+            local txt = string.format("%s  %.1fs", tag, tLand)
+            if lastLabelText ~= txt then
+                reboundLabel.Text = txt
+                lastLabelText = txt
+            end
             reboundLabel.Visible = true
         else
             reboundLabel.Visible = false
@@ -1976,12 +2260,22 @@ local function updateReboundHighlight()
         hideReboundDrawings()
         return
     end
-    local char = liveChar()
-    local root = char and char:FindFirstChild("HumanoidRootPart")
+
+    local now = tick()
+    if not reboundSmooth.key and (now - lastIdleScanAt < 0.045) then
+        return
+    end
+    if not reboundSmooth.key then
+        lastIdleScanAt = now
+    end
+
+    local char, root = liveCharAndRoot(now)
     if not root then
         hideReboundDrawings()
         return
     end
+
+    pruneCaches(now)
 
     -- Lock court floor height strictly when grounded unless player changed floor elevation > 1.0 stud
     if readAttr(char, "InAir") ~= true then
@@ -1993,14 +2287,61 @@ local function updateReboundHighlight()
         reboundFloorY = root.Position.Y - GROUND_OFFSET_FROM_HRP
     end
     local floorY = reboundFloorY
-    local g = getGravity()
-    local now = tick()
+    local g = getGravity(now)
 
-    local ballPart, pos, st, isShot, ballKey = findActiveReboundBall(root, floorY, Options.ReboundMaxDist.Value, g)
+    local dt = reboundSmooth.lastAt > 0 and math.max(0.001, math.min(0.1, now - reboundSmooth.lastAt)) or 0.016
+    reboundSmooth.lastAt = now
+
+    -- Between 0.018s ball-sample ticks when already tracking a ball, glide smoothly along its fitted parabola
+    if reboundSmooth.key and (now - lastActivePollAt < SAMPLE_INTERVAL) then
+        local stCached = ballTrack[reboundSmooth.key]
+        if reboundSmooth.displayLandPos and reboundSmooth.landAtTick then
+            local cur = reboundSmooth.displayLandPos
+            local tgt = reboundSmooth.targetLandPos
+            local dx = tgt.X - cur.X
+            local dz = tgt.Z - cur.Z
+            if dx * dx + dz * dz <= 0.0016 then
+                reboundSmooth.displayLandPos = Vector3.new(tgt.X, floorY + 0.08, tgt.Z)
+            else
+                local alpha = 1 - math.exp(-reboundSmooth.easeRate * dt)
+                reboundSmooth.displayLandPos = Vector3.new(cur.X + dx * alpha, floorY + 0.08, cur.Z + dz * alpha)
+            end
+            if stCached and stCached.fit then
+                local targetBallPos = evalParabola(stCached.fit, now, g)
+                if not reboundSmooth.visualBallPos or (targetBallPos - reboundSmooth.visualBallPos).Magnitude > 6.0 then
+                    reboundSmooth.visualBallPos = targetBallPos
+                else
+                    local vAlpha = 1 - math.exp(-24 * dt)
+                    local vb = reboundSmooth.visualBallPos
+                    reboundSmooth.visualBallPos = Vector3.new(
+                        vb.X + (targetBallPos.X - vb.X) * vAlpha,
+                        vb.Y + (targetBallPos.Y - vb.Y) * vAlpha,
+                        vb.Z + (targetBallPos.Z - vb.Z) * vAlpha
+                    )
+                end
+            end
+            if (now - lastRenderAt >= 0.008) and ensureReboundDrawings() then
+                lastRenderAt = now
+                renderReboundOverlay(
+                    reboundSmooth.visualBallPos,
+                    reboundSmooth.displayLandPos,
+                    reboundSmooth.bounces,
+                    reboundSmooth.landAtTick,
+                    reboundSmooth.mode,
+                    now,
+                    g
+                )
+            end
+        end
+        return
+    end
+
+    lastActivePollAt = now
+    local ballPart, pos, st, isShot, ballKey = findActiveReboundBall(root, floorY, Options.ReboundMaxDist.Value, g, now)
     if not ballPart or not st then
         if reboundSmooth.displayLandPos and reboundSmooth.landAtTick and now - reboundSmooth.lastValidAt <= COAST_GRACE_SEC then
-            reboundSmooth.lastAt = now
-            if ensureReboundDrawings() then
+            if (now - lastRenderAt >= 0.008) and ensureReboundDrawings() then
+                lastRenderAt = now
                 renderReboundOverlay(reboundSmooth.visualBallPos, reboundSmooth.displayLandPos, reboundSmooth.bounces, reboundSmooth.landAtTick, reboundSmooth.mode, now, g)
             end
         else
@@ -2011,13 +2352,13 @@ local function updateReboundHighlight()
 
     if not ensureReboundDrawings() then return end
 
-    local dt = reboundSmooth.lastAt > 0 and math.max(0.001, math.min(0.1, now - reboundSmooth.lastAt)) or 0.016
-    reboundSmooth.lastAt = now
-
     if ballKey ~= reboundSmooth.key then
         if not st.fit or st.fit.span < STAGE1_SPAN or st.fit.rms > 0.35 then
             if reboundSmooth.displayLandPos and reboundSmooth.landAtTick and now - reboundSmooth.lastValidAt <= COAST_GRACE_SEC then
-                renderReboundOverlay(reboundSmooth.visualBallPos, reboundSmooth.displayLandPos, reboundSmooth.bounces, reboundSmooth.landAtTick, reboundSmooth.mode, now, g)
+                if now - lastRenderAt >= 0.008 then
+                    lastRenderAt = now
+                    renderReboundOverlay(reboundSmooth.visualBallPos, reboundSmooth.displayLandPos, reboundSmooth.bounces, reboundSmooth.landAtTick, reboundSmooth.mode, now, g)
+                end
             else
                 hideReboundDrawings()
             end
@@ -2109,8 +2450,7 @@ local function updateReboundHighlight()
     local tgt = reboundSmooth.targetLandPos
     local dx = tgt.X - cur.X
     local dz = tgt.Z - cur.Z
-    local dist = math.sqrt(dx * dx + dz * dz)
-    if dist <= 0.04 then
+    if dx * dx + dz * dz <= 0.0016 then
         reboundSmooth.displayLandPos = Vector3.new(tgt.X, floorY + 0.08, tgt.Z)
     else
         local alpha = 1 - math.exp(-reboundSmooth.easeRate * dt)
@@ -2147,15 +2487,18 @@ local function updateReboundHighlight()
             #cachedHoops))
     end
 
-    renderReboundOverlay(
-        reboundSmooth.visualBallPos,
-        reboundSmooth.displayLandPos,
-        reboundSmooth.bounces,
-        reboundSmooth.landAtTick,
-        reboundSmooth.mode,
-        now,
-        g
-    )
+    if now - lastRenderAt >= 0.008 then
+        lastRenderAt = now
+        renderReboundOverlay(
+            reboundSmooth.visualBallPos,
+            reboundSmooth.displayLandPos,
+            reboundSmooth.bounces,
+            reboundSmooth.landAtTick,
+            reboundSmooth.mode,
+            now,
+            g
+        )
+    end
 end
 
 local reboundRenderConn
@@ -2188,6 +2531,10 @@ Library:OnUnload(function()
     Toggles.AutoGuard:Set(false)
     Toggles.AutoBumpSteal:Set(false)
     Toggles.ReboundESP:Set(false)
+    if greenInputConn then
+        pcall(function() greenInputConn:Disconnect() end)
+        greenInputConn = nil
+    end
     if reboundRenderConn then
         pcall(function() reboundRenderConn:Disconnect() end)
         reboundRenderConn = nil
@@ -2205,6 +2552,14 @@ Library:OnUnload(function()
     keyUpSince[69] = nil
     keyUpSince[32] = nil
     clearBoost()
+    cachedLocalChar = nil
+    cachedLocalRoot = nil
+    cachedLocalAtts = nil
+    cachedChars = {}
+    charCache = {}
+    cachedBalls = {}
+    ballTrack = {}
+    trackedShotBalls = {}
 end)
 
 EssentialsManager:SetLibrary(Library)
