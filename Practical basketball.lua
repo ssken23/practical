@@ -61,7 +61,6 @@ local Window = Library:CreateWindow({
 
 local Tabs = { Main = Window:AddTab("Main", "user"), UISettings = Window:AddTab("UI Settings", "settings") }
 local Auto = Tabs.Main:AddLeftGroupbox("Auto", "boxes")
-local Exploits = Tabs.Main:AddRightGroupbox("Exploits", "boxes")
 local Visuals = Tabs.Main:AddRightGroupbox("Visuals", "boxes")
 
 Auto:AddToggle("Green", {
@@ -81,13 +80,13 @@ Auto:AddSlider("Percent", {
     Max = 100,
     Rounding = 0,
     Suffix = "%",
-    Tooltip = "Higher = release later, closer to the bottom of the meter",
+    Tooltip = "Higher = release later, closer to the end of the meter",
 })
 
 Auto:AddToggle("AutoPing", {
     Text = "Auto Ping",
     Default = true,
-    Tooltip = "Compensates release for network latency (only helps on high ping)",
+    Tooltip = "Automatically adjusts release for real ping (even 200-250ms) and meter speed (including slow Free Throws)",
 })
 
 Auto:AddSlider("PingCompensator", {
@@ -120,28 +119,6 @@ Auto:AddToggle("DebugGreen", {
     Text = "Debug Log",
     Default = false,
     Tooltip = "Prints shot timing to the console",
-})
-
-Auto:AddDivider()
-
-Auto:AddToggle("AutoGuard", {
-    Text = "Auto Guard",
-    Default = false,
-    Tooltip = "Hold G to follow the ball holder's front",
-}):AddKeyPicker("AutoGuardKey", {
-    Mode = "Toggle",
-    Text = "Auto Guard",
-    Popup = { "Toggle" },
-})
-
-Auto:AddSlider("GuardDistance", {
-    Text = "Guard Distance",
-    Default = 4.5,
-    Min = 1,
-    Max = 12,
-    Rounding = 1,
-    Suffix = " studs",
-    Tooltip = "Distance held in front of the ball holder",
 })
 
 Auto:AddDivider()
@@ -198,26 +175,6 @@ Auto:AddSlider("BumpStealCooldown", {
     Tooltip = "Minimum time between automatic R presses",
 })
 
-Exploits:AddToggle("Boost", {
-    Text = "Walkspeed Boost",
-    Default = false,
-    Tooltip = "Locks horizontal speed while moving",
-}):AddKeyPicker("BoostKey", {
-    Mode = "Toggle",
-    Text = "Walkspeed Boost",
-    Popup = { "Toggle" },
-})
-
-Exploits:AddSlider("BoostAmount", {
-    Text = "WalkSpeed",
-    Default = 0,
-    Min = 0,
-    Max = 100,
-    Rounding = 0,
-    Suffix = "",
-    Tooltip = "Locks movement speed from 0 to 100",
-})
-
 Visuals:AddToggle("ReboundESP", {
     Text = "Rebound Highlight",
     Default = false,
@@ -254,12 +211,29 @@ Visuals:AddSlider("ReboundMaxDist", {
     Tooltip = "Ignore flying balls farther away than this (other courts)",
 })
 
-local METER_START = -0.29
-local METER_BOTTOM = -1.467
+local Meter = {
+    defaultProfile = { start = 0.00, peak = 1.00 }, -- "None" and standard -Y meters
+    horizProfile = { start = 0.00, peak = 0.93 },   -- fallback for rot=0 horizontal meters
+    profiles = {
+        VerticalMeter = { start = 0.29, peak = 1.467 }, -- original proven Vertical range
+        FunnelMeter   = { start = 0.00, peak = 1.00 },
+        Funnel2Meter  = { start = 0.00, peak = 1.00 },
+        PillMeter     = { start = 0.00, peak = 1.00 },
+        ArrowMeter    = { start = 0.00, peak = 1.00 },
+        TubeMeter     = { start = 0.00, peak = 0.93 },
+        DiamondMeter  = { start = 0.00, peak = 0.93 },
+    },
+    hrpNames = { "VerticalMeter", "FunnelMeter", "Funnel2Meter", "PillMeter", "ArrowMeter", "BatMeter", "RocketMeter" },
+    headNames = { "TubeMeter", "DiamondMeter", "HoopMeter", "RobloxMeter" },
+    keyX = "x",
+    keyY = "y",
+    cachedChar = nil,
+    cachedGuis = {},
+}
 
-local PING_BASELINE = 60
-local PING_MAX = 250
-local PING_MAX_OFFSET = 8
+local AUTO_PING_REF_RATE = 2.45 -- normal jumpshot normalized fill rate (spans/sec)
+local AUTO_PING_REF_MS = 41     -- baseline server RTT where 86% lands on green
+local AUTO_PING_SCALE = 0.95    -- RTT compensation factor (accounts for Data Ping framing)
 
 local Players = game:GetService("Players")
 local Workspace = game.Workspace
@@ -365,57 +339,67 @@ local function wasdDirection()
     return direction.Unit
 end
 
-local boostProxy
-local guardActive = false
-
-local function clearBoost()
-    local proxy = boostProxy
-    if not proxy then return end
-    boostProxy = nil
-    local current = Workspace:FindFirstChild("ProxyCharacter")
-    if not (current and proxy.Address == current.Address) then return end
-    local velocity = current.AssemblyLinearVelocity
-    current.AssemblyLinearVelocity = Vector3.new(0, velocity.Y, 0)
-end
-
-local function updateBoost()
-    if not Toggles.Boost.Value or not isrbxactive() or guardActive then
-        clearBoost()
-        return
-    end
-    local direction = wasdDirection()
-    local speed = Options.BoostAmount.Value
-    if not direction or speed <= 0 then
-        clearBoost()
-        return
-    end
-    local proxy = Workspace:FindFirstChild("ProxyCharacter")
-    if not proxy then
-        clearBoost()
-        return
-    end
-    local velocity = proxy.AssemblyLinearVelocity
-    local targetX = direction.X * speed
-    local targetZ = direction.Z * speed
-    boostProxy = proxy
-    if math.abs(velocity.X - targetX) <= 0.05 and math.abs(velocity.Z - targetZ) <= 0.05 then return end
-    proxy.AssemblyLinearVelocity = Vector3.new(targetX, velocity.Y, targetZ)
-end
-
--- meterOffset is parked at the bottom of the gauge (-1.467) whenever
--- you are not charging a shot, so the axis key is probed once and cached.
-local meterKey = "y"
-
-local function readMeterY(offset)
+-- meterOffset uses lowercase .x/.y in Matcha (with uppercase fallback),
+-- and meterRotation determines the fill axis and direction for each meter.
+local function readMeterOffset(offset)
     if offset == nil then return end
-    local ok, value = pcall(_getIdx, offset, meterKey)
-    if ok and type(value) == "number" then return value end
-    local alternate = (meterKey == "y") and "Y" or "y"
-    ok, value = pcall(_getIdx, offset, alternate)
-    if ok and type(value) == "number" then
-        meterKey = alternate
-        return value
+    local okX, mx = pcall(_getIdx, offset, Meter.keyX)
+    if not (okX and type(mx) == "number") then
+        local altX = (Meter.keyX == "x") and "X" or "x"
+        okX, mx = pcall(_getIdx, offset, altX)
+        if not (okX and type(mx) == "number") then return end
+        Meter.keyX = altX
     end
+    local okY, my = pcall(_getIdx, offset, Meter.keyY)
+    if not (okY and type(my) == "number") then
+        local altY = (Meter.keyY == "y") and "Y" or "y"
+        okY, my = pcall(_getIdx, offset, altY)
+        if not (okY and type(my) == "number") then return end
+        Meter.keyY = altY
+    end
+    return mx, my
+end
+
+local function projectMeter(mx, my, rot)
+    if rot == 270 or rot == -90 then return -my end
+    if rot == 0 or rot == 360 then return mx end
+    if rot == 90 or rot == -270 then return my end
+    if rot == 180 or rot == -180 then return -mx end
+    local rad = math.rad(rot or 270)
+    return mx * math.cos(rad) + my * math.sin(rad)
+end
+
+local function findActiveMeter(char)
+    if not char then return nil end
+    if Meter.cachedChar ~= char or #Meter.cachedGuis == 0 then
+        local guis = {}
+        local hrp = char:FindFirstChild("HumanoidRootPart")
+        if hrp then
+            for i = 1, #Meter.hrpNames do
+                local name = Meter.hrpNames[i]
+                local gui = hrp:FindFirstChild(name)
+                if gui then guis[#guis + 1] = { name = name, gui = gui } end
+            end
+        end
+        local head = char:FindFirstChild("Head")
+        if head then
+            for i = 1, #Meter.headNames do
+                local name = Meter.headNames[i]
+                local gui = head:FindFirstChild(name)
+                if gui then guis[#guis + 1] = { name = name, gui = gui } end
+            end
+        end
+        Meter.cachedChar = char
+        Meter.cachedGuis = guis
+    end
+    local guis = Meter.cachedGuis
+    for i = 1, #guis do
+        local entry = guis[i]
+        if readAttr(entry.gui, "Active") == true then
+            return entry.name
+        end
+    end
+    return nil
 end
 
 -- The meter Billboards are always present on the character, so the
@@ -427,121 +411,11 @@ local function ball(char, atts)
     if not char then return end
     local a = atts or char:FindFirstChild("Attributes")
     if not (a and a:FindFirstChild("Basketball")) then return end
-    local y = readMeterY(readAttr(char, "meterOffset"))
-    if type(y) ~= "number" then return end
-    return y
-end
-
-------------------------------------------------------------------
--- Auto Guard key ownership
---
--- The old version blindly pressed and released WASD. Every release
--- also released the key you were physically holding, so a busy
--- keyboard left the game's input state out of sync. Now the script
--- only releases keys that it actually pressed itself.
-------------------------------------------------------------------
-
-local guardOwned = {}
-
-local function guardHold(keyCode, want)
-    if want then
-        if guardOwned[keyCode] then return end
-        if iskeypressed(keyCode) then return end
-        keypress(keyCode)
-        guardOwned[keyCode] = true
-    else
-        if not guardOwned[keyCode] then return end
-        guardOwned[keyCode] = nil
-        keyrelease(keyCode)
-    end
-end
-
-local function releaseGuardKeys()
-    if not next(guardOwned) then return end
-    local owned = {}
-    for keyCode in pairs(guardOwned) do owned[#owned + 1] = keyCode end
-    for _, keyCode in ipairs(owned) do guardHold(keyCode, false) end
-end
-
-local function stopGuard()
-    if not guardActive and not next(guardOwned) then return end
-    guardActive = false
-    releaseGuardKeys()
-end
-
-local function guardTarget(now)
-    local _, root = liveCharAndRoot(now)
-    if not root then return end
-    local closest
-    local bestDistance
-    local chars = getCachedCharacters(now)
-    for i = 1, #chars do
-        local model = chars[i]
-        local entry = getCharParts(model, now)
-        if entry.name ~= LocalPlayerName and entry.atts and entry.root then
-            if entry.atts:FindFirstChild("Basketball") then
-                local okPos, tPos = pcall(_getPos, entry.root)
-                if okPos and tPos then
-                    local current = (tPos - root.Position).Magnitude
-                    if not bestDistance or current < bestDistance then
-                        closest = entry.root
-                        bestDistance = current
-                    end
-                else
-                    entry.root = nil
-                end
-            end
-        end
-    end
-    return root, closest
-end
-
-local function updateGuard()
-    if not Toggles.AutoGuard.Value or not isrbxactive() or not iskeypressed(71) then
-        stopGuard()
-        return
-    end
-    local now = tick()
-    local root, target = guardTarget(now)
-    if not (root and target) then
-        stopGuard()
-        return
-    end
-    guardActive = true
-    local camera = Workspace.CurrentCamera
-    if not camera then
-        stopGuard()
-        return
-    end
-    local facing = target.CFrame.LookVector
-    local front = Vector3.new(facing.X, 0, facing.Z)
-    if front.Magnitude <= 0 then
-        stopGuard()
-        return
-    end
-    local destination = target.Position + front.Unit * Options.GuardDistance.Value
-    local direction = destination - root.Position
-    local flat = Vector3.new(direction.X, 0, direction.Z)
-    if flat.Magnitude <= 1.2 then
-        releaseGuardKeys()
-        return
-    end
-    local unit = flat.Unit
-    local cf = camera.CFrame
-    local forward = cf.LookVector
-    local right = cf.RightVector
-    local flatForward = Vector3.new(forward.X, 0, forward.Z)
-    local flatRight = Vector3.new(right.X, 0, right.Z)
-    if flatForward.Magnitude <= 0 or flatRight.Magnitude <= 0 then
-        stopGuard()
-        return
-    end
-    local ahead = unit:Dot(flatForward.Unit)
-    local side = unit:Dot(flatRight.Unit)
-    guardHold(87, ahead > 0.35)
-    guardHold(83, ahead < -0.35)
-    guardHold(68, side > 0.35)
-    guardHold(65, side < -0.35)
+    local mx, my = readMeterOffset(readAttr(char, "meterOffset"))
+    if not mx then return end
+    local rot = readAttr(char, "meterRotation")
+    if type(rot) ~= "number" then rot = 270 end
+    return projectMeter(mx, my, rot), rot
 end
 
 local BUMP_ACTION_PATTERNS = { "bumping", "pushing", "blowbypush", "pickingup" }
@@ -796,18 +670,38 @@ local function pingMs()
     return v
 end
 
-local function pingOffsetPercent(p)
-    if p <= PING_BASELINE then return 0 end
-    if p >= PING_MAX then return PING_MAX_OFFSET end
-    return (p - PING_BASELINE) / (PING_MAX - PING_BASELINE) * PING_MAX_OFFSET
+local function autoPingLeadSec(ping)
+    local baseLead = (1 - Options.Percent.Value / 100) / AUTO_PING_REF_RATE - AUTO_PING_SCALE * (AUTO_PING_REF_MS / 1000)
+    return math.max(0, AUTO_PING_SCALE * (ping / 1000) + baseLead)
 end
 
-local function releaseThreshold(p)
+local function releaseThreshold(p, profile)
+    local prof = profile or Meter.defaultProfile
     local pct = Options.Percent.Value / 100
     if Toggles.AutoPing.Value then
-        pct = pct - (pingOffsetPercent(p) + Options.PingCompensator.Value) / 100
+        -- Fallback estimate before live OLS velocity is measured
+        local span = math.abs(prof.peak - prof.start)
+        local targetPeak = prof.peak - span * (Options.PingCompensator.Value / 100)
+        local thresh = targetPeak - (AUTO_PING_REF_RATE * span) * autoPingLeadSec(p)
+        local minT = prof.start + span * 0.08
+        local maxT = prof.peak - span * 0.01
+        if thresh < minT then return minT end
+        if thresh > maxT then return maxT end
+        return thresh
     end
-    return METER_START + (METER_BOTTOM - METER_START) * pct
+    return prof.start + (prof.peak - prof.start) * pct
+end
+
+local function computeAutoThreshold(s)
+    local prof = s.profile
+    local span = s.span
+    local targetPeak = prof.peak - span * (Options.PingCompensator.Value / 100)
+    local thresh = targetPeak - s.olsVel * autoPingLeadSec(s.ping)
+    local minT = prof.start + span * 0.08
+    local maxT = prof.peak - span * 0.01
+    if thresh < minT then return minT end
+    if thresh > maxT then return maxT end
+    return thresh
 end
 
 ------------------------------------------------------------------
@@ -817,7 +711,7 @@ end
 -- The hopstep uses the same E key and can briefly blip the meter, but
 -- the game leaves Action as Dribbling/Gathering for it. Only these
 -- Action values mean a genuine shot is charging.
-local SHOT_ACTIONS = { "shooting", "dunking", "layup", "clutch", "finish", "reverse" }
+local SHOT_ACTIONS = { "shooting", "dunking", "layup", "clutch", "finish", "reverse", "freethrow", "throw" }
 
 local function isShotAction()
     local char = liveChar()
@@ -889,6 +783,21 @@ local function endSession()
     session = nil
 end
 
+local function resetRamp(s, p, now)
+    s.rampStartAt = now
+    s.rampN = 1
+    s.rampST = 0
+    s.rampSP = p
+    s.rampSTT = 0
+    s.rampSTP = 0
+    s.olsVel = 0
+    s.olsReady = false
+    s.velocity = 0
+    s.previousChangeP = p
+    s.previousChangeAt = now
+    s.lastChangeAt = now
+end
+
 local function beginSession(key)
     -- An echoed press after a green is not a new shot. It must not start
     -- a session, otherwise its release becomes a clutch finish.
@@ -906,24 +815,41 @@ local function beginSession(key)
     if session then return end -- genuine shot already charging, or same press seen twice
     local now = tick()
     local ch, _, atts = liveCharAndRoot(now)
+    local ping = pingMs()
+    local activeName = findActiveMeter(ch)
+    local profile = (activeName and Meter.profiles[activeName]) or Meter.defaultProfile
     if Toggles.DebugGreen.Value then
-        print(string.format("[Green] session start key=%d", key))
+        print(string.format("[Green] session start key=%d meter=%s ping=%.0fms", key, activeName or "None", ping))
     end
     session = {
         key = key,
         char = ch,
         atts = atts,
+        ping = ping,
+        meterName = activeName,
+        profile = profile,
+        lastMeterCheckAt = now,
         startedAt = now,
         released = false,
         moving = false,
-        sawAbove = false,
-        lastY = nil,
+        sawBelow = false,
+        lastP = nil,
+        lastRot = nil,
         lastChangeAt = nil,
-        previousChangeY = nil,
+        previousChangeP = nil,
         previousChangeAt = nil,
         sampleAt = nil,
+        rampStartAt = nil,
+        rampN = 0,
+        rampST = 0,
+        rampSP = 0,
+        rampSTT = 0,
+        rampSTP = 0,
+        olsVel = 0,
+        olsReady = false,
         velocity = 0,
-        threshold = releaseThreshold(pingMs()),
+        threshold = releaseThreshold(ping, profile),
+        span = math.abs(profile.peak - profile.start),
     }
 end
 
@@ -940,9 +866,27 @@ local function stepSession()
     local elapsed = now - s.startedAt
     local sampleInterval = s.sampleAt and (now - s.sampleAt) or 0
     s.sampleAt = now
-    local y = ball(s.char, s.atts)
 
-    if y == nil then
+    if not s.meterName and now - s.lastMeterCheckAt >= 0.015 then
+        s.lastMeterCheckAt = now
+        local activeName = findActiveMeter(s.char)
+        if activeName then
+            s.meterName = activeName
+            local prof = Meter.profiles[activeName] or Meter.defaultProfile
+            if prof ~= s.profile then
+                s.profile = prof
+                s.threshold = releaseThreshold(s.ping, prof)
+                s.span = math.abs(prof.peak - prof.start)
+            end
+            if Toggles.DebugGreen.Value then
+                print(string.format("[Green] active meter=%s threshold=%.4f", activeName, s.threshold))
+            end
+        end
+    end
+
+    local p, rot = ball(s.char, s.atts)
+
+    if p == nil then
         -- Wall clock, not frame count: a slow machine gets the same
         -- grace period as a fast one before the session is dropped.
         if s.moving or elapsed > 1.5 then
@@ -954,67 +898,113 @@ local function stepSession()
         return
     end
 
-    local previous = s.lastY
-    s.lastY = y
+    if not s.meterName and (rot == 0 or rot == 360) and s.profile == Meter.defaultProfile then
+        s.profile = Meter.horizProfile
+        s.threshold = releaseThreshold(s.ping, s.profile)
+        s.span = math.abs(s.profile.peak - s.profile.start)
+    end
 
-    if y > s.threshold then s.sawAbove = true end
+    local rotChanged = s.lastRot ~= nil and rot ~= s.lastRot
+    s.lastRot = rot
+
+    local previous = s.lastP
+    s.lastP = p
 
     if not s.moving then
-        if previous and math.abs(y - previous) > 0.0005 then
+        if Toggles.AutoPing.Value then
+            if p < s.profile.start + s.span * 0.25 then s.sawBelow = true end
+        elseif p < s.threshold then
+            s.sawBelow = true
+        end
+    end
+
+    if rotChanged then
+        resetRamp(s, p, now)
+        previous = nil
+    end
+
+    if not s.moving then
+        if previous and math.abs(p - previous) > 0.0005 then
             s.moving = true
-            s.lastChangeAt = now
-            s.previousChangeY = y
-            s.previousChangeAt = now
+            resetRamp(s, p, now)
+            if p < s.profile.start + s.span * 0.50 and p < s.threshold then
+                s.sawBelow = true
+            end
             if Toggles.DebugGreen.Value then
-                print(string.format("[Green] meter moving at y=%.4f threshold=%.4f", y, s.threshold))
+                print(string.format("[Green] meter moving (%s rot=%d ping=%.0fms) at p=%.4f threshold=%.4f",
+                    s.meterName or "None", rot, s.ping, p, s.threshold))
             end
         end
         return
     end
 
-    if previous and math.abs(y - previous) > 0.0005 then
-        if y > previous + 0.04 then
-            -- Meter jumped back up to start a new shot; reset velocity cleanly
-            s.velocity = 0
-            s.previousChangeY = y
-            s.previousChangeAt = now
-            s.lastChangeAt = now
+    if previous and math.abs(p - previous) > 0.0005 then
+        if p < previous - 0.04 then
+            -- Meter jumped back to start for a new shot; reset ramp cleanly
+            resetRamp(s, p, now)
         else
-            local interval = s.previousChangeAt and (now - s.previousChangeAt) or 0
-            if interval >= 0.012 then
-                s.velocity = (y - s.previousChangeY) / interval
-                s.previousChangeY = y
-                s.previousChangeAt = now
-            end
             s.lastChangeAt = now
+            if p > previous and s.rampStartAt then
+                local t = now - s.rampStartAt
+                s.rampN = s.rampN + 1
+                s.rampST = s.rampST + t
+                s.rampSP = s.rampSP + p
+                s.rampSTT = s.rampSTT + t * t
+                s.rampSTP = s.rampSTP + t * p
+                local denom = s.rampN * s.rampSTT - s.rampST * s.rampST
+                if s.rampN >= 3 and t >= 0.045 and denom > 1e-7 then
+                    local slope = (s.rampN * s.rampSTP - s.rampST * s.rampSP) / denom
+                    if slope > 0 then
+                        s.olsVel = math.max(s.span * 0.25, math.min(s.span * 5.0, slope))
+                        s.olsReady = true
+                        s.velocity = s.olsVel
+                    end
+                end
+            end
+            if not s.olsReady then
+                local interval = s.previousChangeAt and (now - s.previousChangeAt) or 0
+                if interval >= 0.012 then
+                    s.velocity = (p - s.previousChangeP) / interval
+                    s.previousChangeP = p
+                    s.previousChangeAt = now
+                end
+            end
         end
     end
 
+    if Toggles.AutoPing.Value and s.olsReady then
+        s.threshold = computeAutoThreshold(s)
+    end
+    if p < s.threshold then s.sawBelow = true end
+
     local quietFor = now - (s.lastChangeAt or now)
-    local span = math.abs(METER_BOTTOM - METER_START)
+    local span = s.span
 
     if Toggles.Green.Value and not s.released and elapsed >= 0.18 then
         -- The attribute arrives in network steps, so the sample we are
         -- looking at is already up to one step old. Extrapolate by the
-        -- last measured velocity before deciding, which removes the
+        -- measured velocity before deciding, which removes the
         -- systematic lateness a low-FPS machine would otherwise have.
-        local descending = s.velocity < 0
+        local vel = s.olsReady and s.olsVel or s.velocity
+        local ascending = vel > 0
         local horizon = math.min(quietFor, 0.06) + math.min(sampleInterval, 0.05) * 0.5 + Options.ReleaseLead.Value / 1000
-        local projected = y + s.velocity * horizon
-        if descending and projected < y - span * 0.10 then
-            projected = y - span * 0.10
+        local projected = p + vel * horizon
+        if ascending and projected > p + span * 0.12 then
+            projected = p + span * 0.12
         end
 
-        local crossed = y <= s.threshold
-        local willCross = descending and projected <= s.threshold
+        local canAutoRelease = (not Toggles.AutoPing.Value) or s.olsReady or (p >= s.profile.peak - span * 0.04)
+        local crossed = canAutoRelease and (p >= s.threshold)
+        local willCross = canAutoRelease and ascending and (projected >= s.threshold)
 
-        if (crossed or willCross) and (s.sawAbove or descending) then
+        if (crossed or willCross) and (s.sawBelow or ascending) then
             s.released = true
             lockKeyAfterGreen(s.key)
             keyrelease(s.key)
             if Toggles.DebugGreen.Value then
-                print(string.format("[Green] release y=%.4f projected=%.4f threshold=%.4f v=%.3f late=%.0fms",
-                    y, projected, s.threshold, s.velocity, quietFor * 1000))
+                local pct = (s.threshold - s.profile.start) / span * 100
+                print(string.format("[Green] release meter=%s rot=%d ping=%.0fms p=%.4f projected=%.4f threshold=%.4f (%.0f%%) v=%.2f late=%.0fms",
+                    s.meterName or "None", rot, s.ping, p, projected, s.threshold, pct, vel, quietFor * 1000))
             end
             endSession()
             return
@@ -1022,19 +1012,21 @@ local function stepSession()
 
         -- The fill went past the window but the sample that crossed it
         -- was dropped. Release anyway rather than leave it charging.
-        if quietFor >= 0.15 and y <= s.threshold + span * 0.05 then
+        if quietFor >= 0.15 and p >= s.threshold - span * 0.05 then
             s.released = true
             lockKeyAfterGreen(s.key)
             keyrelease(s.key)
             if Toggles.DebugGreen.Value then
-                print(string.format("[Green] late release y=%.4f threshold=%.4f", y, s.threshold))
+                local pct = (s.threshold - s.profile.start) / span * 100
+                print(string.format("[Green] late release meter=%s rot=%d ping=%.0fms p=%.4f threshold=%.4f (%.0f%%)",
+                    s.meterName or "None", rot, s.ping, p, s.threshold, pct))
             end
             endSession()
             return
         end
     end
 
-    if quietFor >= 0.4 or elapsed > 3 then
+    if quietFor >= 0.4 or elapsed > 4 then
         if Toggles.DebugGreen.Value then
             print(string.format("[Green] session end quiet=%.2fs elapsed=%.2fs", quietFor, elapsed))
         end
@@ -1097,65 +1089,70 @@ end)
 
 task.spawn(function()
     while running do
-        updateBoost()
-        task.wait(Toggles.Boost.Value and 0.08 or 0.25)
-    end
-end)
-
-task.spawn(function()
-    while running do
-        updateGuard()
-        task.wait(Toggles.AutoGuard.Value and 0.08 or 0.25)
-    end
-end)
-
-task.spawn(function()
-    while running do
         updateBumpSteal()
         task.wait(Toggles.AutoBumpSteal.Value and 0.03 or 0.20)
     end
 end)
 
 ------------------------------------------------------------------
--- Rebound Landing Highlight (OLS Parabola Lock + Multi-Bounce)
+-- Rebound Landing Highlight (Calibrated Multi-Bounce + Direction)
 --
--- Predicts the floor landing spot of any airborne shot or rebound
--- by fitting a gravity-removed OLS parabola directly to b.Position
--- (g = 45) and hard-locking each ballistic flight segment at discrete
--- milestones until a real physical bounce occurs.
+-- Predicts the floor landing spot and travel direction of any
+-- airborne shot or rebound using live-calibrated backboard/cushion/
+-- rim physics, exact CFrame geometry with 6-step torus bisection,
+-- scripted BackRimOut prediction, instant attribute + residual
+-- bounce triggers, and corner-trimmed OLS parabola fitting.
 ------------------------------------------------------------------
 
 local Rebound = (function()
-local REBOUND_RING_SEGS = 12
-local REBOUND_INNER_SEGS = 8
-local REBOUND_ARC_SEGS = 12
-local BALL_RADIUS = 0.7
-local GROUND_OFFSET_FROM_HRP = 3.80
-local DEFAULT_GRAVITY = 45
-local BOARD_RESTITUTION = 0.825
-local BOARD_TANGENTIAL = 0.92
-local CUSHION_RESTITUTION = 0.58
-local CUSHION_TANGENTIAL = 0.86
-local RIM_RESTITUTION = 0.575
-local RIM_TANGENTIAL = 0.86
-local DEFAULT_RIM_Y_OFFSET = 1.3036804
-local DEFAULT_RIM_RADIUS = 1.4195
-local DEFAULT_RIM_TUBE = 0.10
-local MAX_DEFLECTION_BOUNCES = 2
+local CFG = {
+    RING_SEGS = 12,
+    INNER_SEGS = 8,
+    ARC_SEGS = 16,
+    DIR_SEGS = 3,
+    BALL_RADIUS = 0.7,
+    GROUND_OFFSET_FROM_HRP = 4.18,
+    GOAL_HEIGHT_ABOVE_FLOOR = 9.34,
+    DEFAULT_GRAVITY = 45,
+    BOARD_REST = 0.80,
+    BOARD_MU = 0.30,
+    CUSHION_REST = 0.78,
+    CUSHION_MU = 0.35,
+    RIM_REST = 0.32,
+    RIM_MU = 0.55,
+    SHOT_BACKSPIN = 19.6,
+    DEFAULT_RIM_Y_OFFSET = 1.3036804,
+    DEFAULT_RIM_RADIUS = 1.4085,
+    DEFAULT_RIM_TUBE = 0.095,
+    MAX_BOUNCES = 3,
+    SAMPLE_INTERVAL = 0.010,
+    MAX_SEG_SAMPLES = 180,
+    MIN_FIT_SAMPLES = 4,
+    LAUNCH_QUARANTINE_SEC = 0.060,
+    APPROACH_MIN_DIST = 3.5,
+    APPROACH_MAX_DIST = 18.0,
+    SHOT_STAGE1_SPAN = 0.075,
+    SHOT_STAGE2_SPAN = 0.20,
+    SHOT_STAGE3_SPAN = 0.48,
+    SHOT_STAGE4_SPAN = 0.90,
+    SHOT_STAGE2_MOVE = 0.55,
+    SHOT_STAGE2_MODE = 0.35,
+    SHOT_STAGE3_MOVE = 0.45,
+    SHOT_STAGE4_MOVE = 0.45,
+    SHOT_STAGE5_MOVE = 0.35,
+    REB_STAGE1_SPAN = 0.045,
+    REB_STAGE2_SPAN = 0.11,
+    REB_STAGE3_SPAN = 0.22,
+    REB_STAGE2_MOVE = 0.35,
+    REB_STAGE3_MOVE = 0.25,
+    HARD_BOUNCE_RESIDUAL = 0.65,
+    SOFT_BOUNCE_RESIDUAL = 0.28,
+    CORNER_TRIM_THRESH = 0.20,
+    BALL_STALE_SEC = 0.35,
+    COAST_GRACE_SEC = 0.25,
+}
 
-local SAMPLE_INTERVAL = 0.018
-local MAX_SEG_SAMPLES = 60
-local MIN_FIT_SAMPLES = 4
-local STAGE1_SPAN = 0.075
-local STAGE2_SPAN = 0.22
-local STAGE3_SPAN = 0.45
-local STAGE2_MOVE_THRESH = 1.2
-local STAGE2_MODE_THRESH = 0.8
-local STAGE3_MOVE_THRESH = 2.5
-local RESIDUAL_BOUNCE_THRESH = 0.50
-local CORNER_TRIM_THRESH = 0.22
-local BALL_STALE_SEC = 0.35
-local COAST_GRACE_SEC = 0.25
+local function _getCFrame(obj) return obj.CFrame end
 
 local COLOR_SHOT = Color3.fromRGB(0, 210, 255)      -- cyan while flying toward rim
 local COLOR_BANK = Color3.fromRGB(255, 195, 40)     -- gold when backboard deflection is predicted
@@ -1172,8 +1169,8 @@ local function buildRingUnit(count)
     return unit
 end
 
-local RING_OUTER_UNIT = buildRingUnit(REBOUND_RING_SEGS)
-local RING_INNER_UNIT = buildRingUnit(REBOUND_INNER_SEGS)
+local RING_OUTER_UNIT = buildRingUnit(CFG.RING_SEGS)
+local RING_INNER_UNIT = buildRingUnit(CFG.INNER_SEGS)
 
 -- Reusable scratch buffers and Drawing diff state (avoids per-frame GC allocations & Drawing bridge writes)
 local ringPts = {}
@@ -1182,10 +1179,13 @@ local activeBouncesBuf = {}
 local heldKeysCache = {}
 local validSetBuf = {}
 local arcLineVisible = {}
+local arcLineThick = {}
 
 local reboundOuterLines = {}
 local reboundInnerLines = {}
 local reboundArcLines = {}
+local reboundDirLines = {}
+local dirLinesVisible = false
 local reboundCenterDot = nil
 local reboundBounceDot = nil
 local reboundLabel = nil
@@ -1194,17 +1194,22 @@ local reboundDrawingsVisible = false
 
 local lastOuterColor = nil
 local lastInnerColor = nil
+local lastDirColor = nil
 local lastCenterColor = nil
 local lastBounceColor = nil
 local lastLabelColor = nil
 local lastLabelText = nil
 
 local reboundFloorY = nil
+local cachedFoot = nil
+local cachedFootChar = nil
+local lastFloorCheckAt = 0
 local trackedShotBalls = {} -- [ballKey] = expireTick
-local ballTrack = {}        -- [ballKey] = { samples, lastSampleAt, lastPos, lastPosAt, segId, bounceCount, lastBounceY, fit, outlierCount, estSpeed, estVy, lastAttrAt, midShot, putback, hitBoard }
+local ballTrack = {}        -- [ballKey] = segment & shot metadata
 local cachedHoops = {}
+local hoopByGoalKey = {}    -- [goalKey] = hoop record
 local lastHoopScanAt = 0
-local cachedGravity = DEFAULT_GRAVITY
+local cachedGravity = CFG.DEFAULT_GRAVITY
 local lastGravityAt = 0
 local cachedBallsFolder = nil
 local cachedBalls = {}      -- { { part = b, key = key, lastScanPos = nil }, ... }
@@ -1228,6 +1233,9 @@ local reboundSmooth = {
     bounces = {},
     landAtTick = nil,
     mode = "SHOT",
+    landDirX = 0,
+    landDirZ = 0,
+    hasLandDir = false,
     visualBallPos = nil,
     lastAt = 0,
     lastValidAt = 0,
@@ -1243,6 +1251,9 @@ local function resetReboundSmooth()
     reboundSmooth.bounces = {}
     reboundSmooth.landAtTick = nil
     reboundSmooth.mode = "SHOT"
+    reboundSmooth.landDirX = 0
+    reboundSmooth.landDirZ = 0
+    reboundSmooth.hasLandDir = false
     reboundSmooth.visualBallPos = nil
     reboundSmooth.lastAt = 0
     reboundSmooth.lastValidAt = 0
@@ -1267,22 +1278,29 @@ local function ensureReboundDrawings()
         return false
     end
 
-    for i = 1, REBOUND_RING_SEGS do
+    for i = 1, CFG.RING_SEGS do
         local line = makeLine(2, 2)
         if not line then return false end
         reboundOuterLines[i] = line
     end
-    for i = 1, REBOUND_INNER_SEGS do
+    for i = 1, CFG.INNER_SEGS do
         local line = makeLine(1, 2)
         if not line then return false end
         reboundInnerLines[i] = line
     end
-    for i = 1, REBOUND_ARC_SEGS do
+    for i = 1, CFG.ARC_SEGS do
         local line = makeLine(2, 1)
         if not line then return false end
         reboundArcLines[i] = line
         arcLineVisible[i] = false
+        arcLineThick[i] = 2
     end
+    for i = 1, CFG.DIR_SEGS do
+        local line = makeLine(2, 3)
+        if not line then return false end
+        reboundDirLines[i] = line
+    end
+    dirLinesVisible = false
 
     local okC, dot = pcall(Drawing.new, "Circle")
     if okC and dot then
@@ -1297,7 +1315,7 @@ local function ensureReboundDrawings()
     local okB, bDot = pcall(Drawing.new, "Circle")
     if okB and bDot then
         bDot.Visible = false
-        bDot.Radius = 5
+        bDot.Radius = 6
         bDot.NumSides = 16
         bDot.Thickness = 2
         bDot.ZIndex = 3
@@ -1328,11 +1346,15 @@ local function hideReboundDrawings()
     if not reboundDrawingsReady or not reboundDrawingsVisible then return end
     for i = 1, #reboundOuterLines do reboundOuterLines[i].Visible = false end
     for i = 1, #reboundInnerLines do reboundInnerLines[i].Visible = false end
-    for i = 1, REBOUND_ARC_SEGS do
+    for i = 1, CFG.ARC_SEGS do
         if arcLineVisible[i] then
             reboundArcLines[i].Visible = false
             arcLineVisible[i] = false
         end
+    end
+    if dirLinesVisible then
+        for i = 1, CFG.DIR_SEGS do reboundDirLines[i].Visible = false end
+        dirLinesVisible = false
     end
     if reboundCenterDot then reboundCenterDot.Visible = false end
     if reboundBounceDot then reboundBounceDot.Visible = false end
@@ -1350,6 +1372,8 @@ local function destroyReboundDrawings()
     removeList(reboundOuterLines)
     removeList(reboundInnerLines)
     removeList(reboundArcLines)
+    removeList(reboundDirLines)
+    dirLinesVisible = false
     if reboundCenterDot then
         pcall(_removeDrawing, reboundCenterDot)
         reboundCenterDot = nil
@@ -1367,11 +1391,15 @@ local function destroyReboundDrawings()
     reboundDrawingsVisible = false
     lastOuterColor = nil
     lastInnerColor = nil
+    lastDirColor = nil
     lastCenterColor = nil
     lastBounceColor = nil
     lastLabelColor = nil
     lastLabelText = nil
-    for i = 1, REBOUND_ARC_SEGS do arcLineVisible[i] = false end
+    for i = 1, CFG.ARC_SEGS do
+        arcLineVisible[i] = false
+        arcLineThick[i] = 2
+    end
 end
 
 local function getGravity(now)
@@ -1384,17 +1412,23 @@ local function getGravity(now)
     return cachedGravity
 end
 
-local function makePlaneData(partPos, partSize, normal, uAxis, rest, tan)
+local function makePlaneData(partCF, partSize, normal, uAxis, rest, mu, kind)
+    local rv = partCF.RightVector
+    local uv = partCF.UpVector
+    local lv = partCF.LookVector
+    local halfThick = 0.5 * (math.abs(rv:Dot(normal)) * partSize.X + math.abs(uv:Dot(normal)) * partSize.Y + math.abs(lv:Dot(normal)) * partSize.Z)
+    local halfWidth = 0.5 * (math.abs(rv:Dot(uAxis)) * partSize.X + math.abs(uv:Dot(uAxis)) * partSize.Y + math.abs(lv:Dot(uAxis)) * partSize.Z)
+    local halfHeight = 0.5 * (math.abs(rv.Y) * partSize.X + math.abs(uv.Y) * partSize.Y + math.abs(lv.Y) * partSize.Z)
     return {
-        center = partPos,
+        center = partCF.Position,
         normal = normal,
         uAxis = uAxis,
-        halfWidth = math.max(partSize.X, partSize.Z) * 0.5,
-        halfHeight = partSize.Y * 0.5,
-        halfThick = math.min(partSize.X, partSize.Z) * 0.5,
+        halfWidth = halfWidth,
+        halfHeight = halfHeight,
+        halfThick = halfThick,
         rest = rest,
-        tan = tan,
-        kind = "board",
+        mu = mu,
+        kind = kind or "board",
     }
 end
 
@@ -1403,6 +1437,7 @@ local function refreshHoops(now)
     if now - lastHoopScanAt < ttl then return cachedHoops end
     lastHoopScanAt = now
     local list = {}
+    local byGoal = {}
     local hoops = Workspace:FindFirstChild("Hoops")
     if hoops then
         for i, hoop in ipairs(hoops:GetChildren()) do
@@ -1411,10 +1446,11 @@ local function refreshHoops(now)
             local cushion = bb and bb:FindFirstChild("Cushion")
             local goal = hoop:FindFirstChild("Goal")
             if base and goal then
-                local okP, bPos = pcall(_getPos, base)
+                local okCF, bCF = pcall(_getCFrame, base)
                 local okS, bSize = pcall(_getSize, base)
                 local okG, gPos = pcall(_getPos, goal)
-                if okP and bPos and okS and bSize and okG and gPos then
+                if okCF and bCF and okS and bSize and okG and gPos then
+                    local bPos = bCF.Position
                     local toGoal = Vector3.new(gPos.X - bPos.X, 0, gPos.Z - bPos.Z)
                     if toGoal.Magnitude > 0.1 then
                         local normal = toGoal.Unit
@@ -1422,24 +1458,27 @@ local function refreshHoops(now)
 
                         local cushionData = nil
                         if cushion then
-                            local okCP, cPos = pcall(_getPos, cushion)
+                            local okCCF, cCF = pcall(_getCFrame, cushion)
                             local okCS, cSize = pcall(_getSize, cushion)
-                            if okCP and cPos and okCS and cSize then
-                                cushionData = makePlaneData(cPos, cSize, normal, uAxis, CUSHION_RESTITUTION, CUSHION_TANGENTIAL)
+                            if okCCF and cCF and okCS and cSize then
+                                cushionData = makePlaneData(cCF, cSize, normal, uAxis, CFG.CUSHION_REST, CFG.CUSHION_MU, "board")
                             end
                         end
 
-                        local rimPart = nil
+                        local rimColPart = nil
+                        local rimVisPart = nil
                         local funcs = bb:FindFirstChild("Functionals")
                         local objs = funcs and funcs:FindFirstChild("Objects")
                         if objs then
                             local clientRim = objs:FindFirstChild("ClientRim")
-                            rimPart = (clientRim and clientRim:FindFirstChild("Rim")) or objs:FindFirstChild("Rim")
+                            rimColPart = clientRim and clientRim:FindFirstChild("RimCollision")
+                            rimVisPart = (clientRim and clientRim:FindFirstChild("Rim")) or objs:FindFirstChild("Rim")
                         end
 
-                        local rimCenter = gPos + Vector3.new(0, DEFAULT_RIM_Y_OFFSET, 0)
-                        local rimRadius = DEFAULT_RIM_RADIUS
-                        local rimTube = DEFAULT_RIM_TUBE
+                        local rimCenter = gPos + Vector3.new(0, CFG.DEFAULT_RIM_Y_OFFSET, 0)
+                        local rimRadius = CFG.DEFAULT_RIM_RADIUS
+                        local rimTube = CFG.DEFAULT_RIM_TUBE
+                        local rimPart = rimColPart or rimVisPart
                         if rimPart then
                             local okRP, rPos = pcall(_getPos, rimPart)
                             local okRS, rSize = pcall(_getSize, rimPart)
@@ -1447,14 +1486,24 @@ local function refreshHoops(now)
                                 rimCenter = rPos
                             end
                             if okRS and rSize then
-                                rimRadius = math.max(rSize.X, rSize.Z) * 0.5 - 0.08
-                                rimTube = math.max(0.08, rSize.Y * 0.5)
+                                if rimPart == rimColPart then
+                                    rimTube = math.max(0.08, math.min(0.10, math.min(rSize.X, rSize.Y, rSize.Z) * 0.5))
+                                    rimRadius = math.max(rSize.X, rSize.Y, rSize.Z) * 0.5 - rimTube
+                                else
+                                    rimTube = math.max(0.08, math.min(0.10, rSize.Y * 0.5))
+                                    rimRadius = math.max(rSize.X, rSize.Z) * 0.5 - rimTube
+                                end
                             end
                         end
 
-                        list[#list + 1] = {
+                        local okGA, goalAddr = pcall(_getAddr, goal)
+                        local goalKey = (okGA and goalAddr) or goal
+                        local hp = {
                             id = i,
-                            board = makePlaneData(bPos, bSize, normal, uAxis, BOARD_RESTITUTION, BOARD_TANGENTIAL),
+                            goalKey = goalKey,
+                            goalPos = gPos,
+                            floorY = gPos.Y - CFG.GOAL_HEIGHT_ABOVE_FLOOR,
+                            board = makePlaneData(bCF, bSize, normal, uAxis, CFG.BOARD_REST, CFG.BOARD_MU, "board"),
                             cushion = cushionData,
                             rim = {
                                 center = rimCenter,
@@ -1462,12 +1511,15 @@ local function refreshHoops(now)
                                 tube = rimTube,
                             },
                         }
+                        list[#list + 1] = hp
+                        byGoal[goalKey] = hp
                     end
                 end
             end
         end
     end
     cachedHoops = list
+    hoopByGoalKey = byGoal
     return cachedHoops
 end
 
@@ -1568,7 +1620,7 @@ local function pruneCaches(now)
 end
 
 local function solveFloorTime(y0, vy, floorY, g)
-    local landCenterY = floorY + BALL_RADIUS
+    local landCenterY = floorY + CFG.BALL_RADIUS
     local dy = y0 - landCenterY
     local disc = vy * vy + 2 * g * dy
     if disc < 0 then return nil end
@@ -1577,15 +1629,24 @@ local function solveFloorTime(y0, vy, floorY, g)
     return t
 end
 
+-- Supports front-face and back-face hits with anisotropic tangential damping
 local function intersectBoardPlane(p, v, g, tMax, plane)
     local vn = v.X * plane.normal.X + v.Z * plane.normal.Z
-    if vn >= -0.5 then return nil end
     local relX = p.X - plane.center.X
     local relZ = p.Z - plane.center.Z
     local distToPlane = relX * plane.normal.X + relZ * plane.normal.Z
-    local stopDist = plane.halfThick + BALL_RADIUS
-    if distToPlane < stopDist - 0.35 or distToPlane > 55 then return nil end
-    local tHit = (stopDist - distToPlane) / vn
+    local stopDist = plane.halfThick + CFG.BALL_RADIUS
+    local hitNormal
+    local tHit
+    if vn < -0.5 and distToPlane >= stopDist - 0.35 and distToPlane <= 55 then
+        hitNormal = plane.normal
+        tHit = (stopDist - distToPlane) / vn
+    elseif vn > 0.5 and distToPlane <= -stopDist + 0.35 and distToPlane >= -55 then
+        hitNormal = -plane.normal
+        tHit = (-stopDist - distToPlane) / vn
+    else
+        return nil
+    end
     if tHit <= 0.01 or tHit >= tMax then return nil end
     local hx = p.X + v.X * tHit
     local hy = p.Y + v.Y * tHit - 0.5 * g * tHit * tHit
@@ -1594,12 +1655,13 @@ local function intersectBoardPlane(p, v, g, tMax, plane)
     local offY = hy - plane.center.Y
     local offZ = hz - plane.center.Z
     local lat = math.abs(offX * plane.uAxis.X + offZ * plane.uAxis.Z)
-    if lat <= plane.halfWidth + 0.38 and math.abs(offY) <= plane.halfHeight + 0.38 then
-        return tHit, Vector3.new(hx, hy, hz), plane.normal, plane.rest, plane.tan, plane.kind
+    if lat <= plane.halfWidth + 0.30 and math.abs(offY) <= plane.halfHeight + 0.30 then
+        return tHit, Vector3.new(hx, hy, hz), hitNormal, plane.rest, plane.mu, plane.kind
     end
     return nil
 end
 
+-- 0.005s torus sweep with 6-step binary search for exact contact normal
 local function intersectRimTorus(p, v, g, tMax, rim)
     local rx0 = p.X - rim.center.X
     local rz0 = p.Z - rim.center.Z
@@ -1610,13 +1672,13 @@ local function intersectRimTorus(p, v, g, tMax, rim)
     end
     local cx = rx0 + v.X * tClosest
     local cz = rz0 + v.Z * tClosest
-    local hitR = BALL_RADIUS + rim.tube
+    local hitR = CFG.BALL_RADIUS + rim.tube
     if math.sqrt(cx * cx + cz * cz) > rim.radius + hitR + 0.6 then
         return nil
     end
 
-    local tStart = math.max(0.01, tClosest - 0.30)
-    local tEnd = math.min(tMax, tClosest + 0.30)
+    local tStart = math.max(0.01, tClosest - 0.35)
+    local tEnd = math.min(tMax, tClosest + 0.35)
     local t = tStart
     while t <= tEnd do
         local px = p.X + v.X * t
@@ -1626,101 +1688,239 @@ local function intersectRimTorus(p, v, g, tMax, rim)
         local rz = pz - rim.center.Z
         local rho = math.sqrt(rx * rx + rz * rz)
         if rho > 0.001 then
-            local scale = rim.radius / rho
-            local qx = rim.center.X + rx * scale
-            local qz = rim.center.Z + rz * scale
-            local nx = px - qx
+            local sc = rim.radius / rho
+            local nx = px - (rim.center.X + rx * sc)
             local ny = py - rim.center.Y
-            local nz = pz - qz
+            local nz = pz - (rim.center.Z + rz * sc)
             local d = math.sqrt(nx * nx + ny * ny + nz * nz)
             if d <= hitR and d > 0.0001 then
-                local bestT = t
+                local lo = math.max(0.01, t - 0.005)
+                local hi = t
                 local bx, by, bz = px, py, pz
                 local bnx, bny, bnz, bd = nx, ny, nz, d
-                local tMid = t - 0.003
-                if tMid > 0.01 then
-                    local mx = p.X + v.X * tMid
-                    local my = p.Y + v.Y * tMid - 0.5 * g * tMid * tMid
-                    local mz = p.Z + v.Z * tMid
+                for _ = 1, 6 do
+                    local mid = (lo + hi) * 0.5
+                    local mx = p.X + v.X * mid
+                    local my = p.Y + v.Y * mid - 0.5 * g * mid * mid
+                    local mz = p.Z + v.Z * mid
                     local mrx = mx - rim.center.X
                     local mrz = mz - rim.center.Z
                     local mrho = math.sqrt(mrx * mrx + mrz * mrz)
                     if mrho > 0.001 then
                         local ms = rim.radius / mrho
-                        local mqx = rim.center.X + mrx * ms
-                        local mqz = rim.center.Z + mrz * ms
-                        local mnx = mx - mqx
+                        local mnx = mx - (rim.center.X + mrx * ms)
                         local mny = my - rim.center.Y
-                        local mnz = mz - mqz
+                        local mnz = mz - (rim.center.Z + mrz * ms)
                         local md = math.sqrt(mnx * mnx + mny * mny + mnz * mnz)
                         if md <= hitR and md > 0.0001 then
-                            bestT = tMid
+                            hi = mid
                             bx, by, bz = mx, my, mz
                             bnx, bny, bnz, bd = mnx, mny, mnz, md
+                        else
+                            lo = mid
                         end
+                    else
+                        lo = mid
                     end
                 end
                 local N = Vector3.new(bnx / bd, bny / bd, bnz / bd)
-                local vy = v.Y - g * bestT
+                local vy = v.Y - g * hi
                 if (v.X * N.X + vy * N.Y + v.Z * N.Z) < -0.5 then
-                    return bestT, Vector3.new(bx, by, bz), N, RIM_RESTITUTION, RIM_TANGENTIAL, "rim"
+                    return hi, Vector3.new(bx, by, bz), N, CFG.RIM_REST, CFG.RIM_MU, "rim"
                 end
             end
         end
-        t = t + 0.006
+        t = t + 0.005
     end
     return nil
 end
 
--- Simulates up to MAX_DEFLECTION_BOUNCES off Backboard Base, Cushion, and Rim Torus
-local function predictTrajectory(pos, vel, floorY, g, now)
+-- Detects scripted Shared.Config.Game.Basketball.BackRimOut trajectories above the physical rim
+local function checkScriptedBackRimOut(p, v, g, tLimit, hp, launchPos, shotMag)
+    if not (hp and launchPos and shotMag and shotMag > 2) then return nil end
+    local toS = Vector3.new(launchPos.X - hp.goalPos.X, 0, launchPos.Z - hp.goalPos.Z)
+    if toS.Magnitude <= 0.5 then return nil end
+    local dir = toS.Unit
+    local pTarget = hp.rim.center - dir * 0.677 + Vector3.new(0, 0.75, 0)
+    local hSpdSq = v.X * v.X + v.Z * v.Z
+    if hSpdSq < 1 then return nil end
+    local tC = -((p.X - pTarget.X) * v.X + (p.Z - pTarget.Z) * v.Z) / hSpdSq
+    if tC < 0.01 or tC > tLimit + 0.08 then return nil end
+
+    local bestT, bestD, bestP = nil, 0.42, nil
+    local t = math.max(0.01, tC - 0.08)
+    local tEnd = math.min(tLimit, tC + 0.08)
+    while t <= tEnd do
+        local px = p.X + v.X * t
+        local py = p.Y + v.Y * t - 0.5 * g * t * t
+        local pz = p.Z + v.Z * t
+        local dx, dy, dz = px - pTarget.X, py - pTarget.Y, pz - pTarget.Z
+        local d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if d <= bestD then
+            bestD = d
+            bestT = t
+            bestP = Vector3.new(px, py, pz)
+        end
+        t = t + 0.004
+    end
+    if not bestT then return nil end
+
+    local v85 = math.max(0.1, math.min(1.8, shotMag / 23.5 + 0.1))
+    local v87 = math.max(0.4, math.min(0.5, shotMag / 35))
+    local waypoint = hp.goalPos + dir * 2.839 + Vector3.new(0, 2.6073608 + v85, 0)
+    local tWp = (bestP - waypoint).Magnitude / 85 + v87
+    if tWp <= 0.05 then return nil end
+    local vAfter = Vector3.new(
+        (waypoint.X - bestP.X) / tWp,
+        (waypoint.Y - bestP.Y + 0.5 * g * tWp * tWp) / tWp,
+        (waypoint.Z - bestP.Z) / tWp
+    )
+    return bestT, bestP, dir, vAfter
+end
+
+-- Extracts world-space angular velocity (wx, wy, wz) from consecutive CFrames (dR = R2 * R1^T)
+local function extractOmega(r1, u1, l1, r2, u2, l2, dt)
+    if dt < 0.006 or dt > 0.05 then return nil end
+    local m11 = r2.X * r1.X + u2.X * u1.X + l2.X * l1.X
+    local m22 = r2.Y * r1.Y + u2.Y * u1.Y + l2.Y * l1.Y
+    local m33 = r2.Z * r1.Z + u2.Z * u1.Z + l2.Z * l1.Z
+    local m32 = r2.Z * r1.Y + u2.Z * u1.Y + l2.Z * l1.Y
+    local m23 = r2.Y * r1.Z + u2.Y * u1.Z + l2.Y * l1.Z
+    local m13 = r2.X * r1.Z + u2.X * u1.Z + l2.X * l1.Z
+    local m31 = r2.Z * r1.X + u2.Z * u1.X + l2.Z * l1.X
+    local m21 = r2.Y * r1.X + u2.Y * u1.X + l2.Y * l1.X
+    local m12 = r2.X * r1.Y + u2.X * u1.Y + l2.X * l1.Y
+    local tr = m11 + m22 + m33
+    local cosT = math.max(-1, math.min(1, (tr - 1) * 0.5))
+    local ax = (m32 - m23) * 0.5
+    local ay = (m13 - m31) * 0.5
+    local az = (m21 - m12) * 0.5
+    local sinT = math.sqrt(ax * ax + ay * ay + az * az)
+    if sinT < 1e-4 then return 0, 0, 0 end
+    local theta = math.atan2(sinT, cosT)
+    if theta > 1.9 then return nil end
+    local s = theta / (sinT * dt)
+    local wx, wy, wz = ax * s, ay * s, az * s
+    if wx * wx + wy * wy + wz * wz > 25600 then return nil end
+    return wx, wy, wz
+end
+
+-- Exact solid-sphere rigid-body impact with Coulomb friction & backspin (I = 2/5 m R^2)
+local function bounceSphere(vx, vy, vz, wx, wy, wz, nx, ny, nz, e, mu)
+    local vn = vx * nx + vy * ny + vz * nz
+    if vn >= 0 then return vx, vy, vz, wx, wy, wz end
+    local jn = -(1 + e) * vn
+    local R = CFG.BALL_RADIUS
+    local rx, ry, rz = -R * nx, -R * ny, -R * nz
+    local vcx = vx + (wy * rz - wz * ry)
+    local vcy = vy + (wz * rx - wx * rz)
+    local vcz = vz + (wx * ry - wy * rx)
+    local vcn = vcx * nx + vcy * ny + vcz * nz
+    local vtx = vcx - vcn * nx
+    local vty = vcy - vcn * ny
+    local vtz = vcz - vcn * nz
+    local vtMag = math.sqrt(vtx * vtx + vty * vty + vtz * vtz)
+    local jtx, jty, jtz = 0, 0, 0
+    if vtMag > 1e-5 then
+        local jt = math.min((2 / 7) * vtMag, mu * jn)
+        local inv = -jt / vtMag
+        jtx = vtx * inv
+        jty = vty * inv
+        jtz = vtz * inv
+    end
+    local nvx = vx + jn * nx + jtx
+    local nvy = vy + jn * ny + jty
+    local nvz = vz + jn * nz + jtz
+    local k = 2.5 / R
+    local nwx = wx + k * ((-ny) * jtz - (-nz) * jty)
+    local nwy = wy + k * ((-nz) * jtx - (-nx) * jtz)
+    local nwz = wz + k * ((-nx) * jty - (-ny) * jtx)
+    return nvx, nvy, nvz, nwx, nwy, nwz
+end
+
+-- Simulates up to CFG.MAX_BOUNCES off Backboard Base, Cushion, Rim Torus, and scripted BackRimOut
+local function predictTrajectory(pos, vel, floorY, g, now, shotMeta)
     local hoops = refreshHoops(now)
+    local targetHoop = shotMeta and shotMeta.targetHoop or nil
     local curPos = pos
     local curVel = vel
+    local wx, wy, wz = 0, 0, 0
+    if shotMeta and shotMeta.hasLiveSpin then
+        wx, wy, wz = shotMeta.wx, shotMeta.wy, shotMeta.wz
+    elseif shotMeta and shotMeta.isInitialShot then
+        local hMag = math.sqrt(vel.X * vel.X + vel.Z * vel.Z)
+        if hMag > 1.0 then
+            wx = -(vel.Z / hMag) * CFG.SHOT_BACKSPIN
+            wz = (vel.X / hMag) * CFG.SHOT_BACKSPIN
+        end
+    end
     local totalT = 0
     local bounces = {}
     local lastSurfaceKey = nil
 
-    for bounceIdx = 1, MAX_DEFLECTION_BOUNCES do
+    for bounceIdx = 1, CFG.MAX_BOUNCES do
         local tFloor = solveFloorTime(curPos.Y, curVel.Y, floorY, g)
         if not tFloor then
             if bounceIdx == 1 then return nil end
             break
         end
 
-        local bestT, bestPos, bestNormal, bestRest, bestTan, bestKind, bestKey
-        local function considerHit(key, tHit, hPos, normal, rest, tan, kind)
+        local bestT, bestPos, bestNormal, bestRest, bestMu, bestKind, bestKey
+        local bestVAfter = nil
+        local function considerHit(key, tHit, hPos, normal, rest, mu, kind)
             if not tHit then return end
             if key == lastSurfaceKey and tHit < 0.04 then return end
             if not bestT or tHit < bestT then
-                bestT, bestPos, bestNormal, bestRest, bestTan, bestKind, bestKey = tHit, hPos, normal, rest, tan, kind, key
+                bestT, bestPos, bestNormal, bestRest, bestMu, bestKind, bestKey = tHit, hPos, normal, rest, mu, kind, key
+                bestVAfter = nil
             end
         end
 
         for i = 1, #hoops do
             local hp = hoops[i]
-            local t1, p1, n1, r1, tn1, k1 = intersectBoardPlane(curPos, curVel, g, tFloor, hp.board)
-            considerHit(hp.id .. ":board", t1, p1, n1, r1, tn1, k1)
-            if hp.cushion then
-                local t2, p2, n2, r2, tn2, k2 = intersectBoardPlane(curPos, curVel, g, tFloor, hp.cushion)
-                considerHit(hp.id .. ":cushion", t2, p2, n2, r2, tn2, k2)
+            local near = true
+            if targetHoop then
+                near = (hp == targetHoop) or ((hp.goalPos - curPos).Magnitude <= 20)
+            else
+                near = ((hp.goalPos - curPos).Magnitude <= 60)
             end
-            local t3, p3, n3, r3, tn3, k3 = intersectRimTorus(curPos, curVel, g, tFloor, hp.rim)
-            considerHit(hp.id .. ":rim", t3, p3, n3, r3, tn3, k3)
+            if near then
+                local t1, p1, n1, r1, m1, k1 = intersectBoardPlane(curPos, curVel, g, tFloor, hp.board)
+                considerHit(hp.id .. ":board", t1, p1, n1, r1, m1, k1)
+                if hp.cushion then
+                    local t2, p2, n2, r2, m2, k2 = intersectBoardPlane(curPos, curVel, g, tFloor, hp.cushion)
+                    considerHit(hp.id .. ":cushion", t2, p2, n2, r2, m2, k2)
+                end
+                local t3, p3, n3, r3, m3, k3 = intersectRimTorus(curPos, curVel, g, tFloor, hp.rim)
+                considerHit(hp.id .. ":rim", t3, p3, n3, r3, m3, k3)
+            end
+        end
+
+        if bounceIdx == 1 and shotMeta and shotMeta.isInitialShot and targetHoop then
+            local tS, pS, dirS, vS = checkScriptedBackRimOut(curPos, curVel, g, bestT or tFloor, targetHoop, shotMeta.launchPos, shotMeta.lastShotMag)
+            if tS and (not bestT or tS < bestT) then
+                bestT, bestPos, bestNormal, bestKind, bestKey, bestVAfter = tS, pS, dirS, "rim", targetHoop.id .. ":scriptrim", vS
+            end
         end
 
         if not bestT then
             local landPos = Vector3.new(curPos.X + curVel.X * tFloor, floorY + 0.08, curPos.Z + curVel.Z * tFloor)
-            return landPos, totalT + tFloor, bounces
+            return landPos, totalT + tFloor, bounces, curVel.X, curVel.Z
         end
 
-        local vHit = Vector3.new(curVel.X, curVel.Y - g * bestT, curVel.Z)
-        local vn = vHit.X * bestNormal.X + vHit.Y * bestNormal.Y + vHit.Z * bestNormal.Z
-        local vAfter = Vector3.new(
-            (vHit.X - vn * bestNormal.X) * bestTan - vn * bestNormal.X * bestRest,
-            (vHit.Y - vn * bestNormal.Y) * bestTan - vn * bestNormal.Y * bestRest,
-            (vHit.Z - vn * bestNormal.Z) * bestTan - vn * bestNormal.Z * bestRest
-        )
+        local vAfter = bestVAfter
+        if not vAfter then
+            local nvx, nvy, nvz
+            nvx, nvy, nvz, wx, wy, wz = bounceSphere(
+                curVel.X, curVel.Y - g * bestT, curVel.Z,
+                wx, wy, wz,
+                bestNormal.X, bestNormal.Y, bestNormal.Z,
+                bestRest, bestMu
+            )
+            vAfter = Vector3.new(nvx, nvy, nvz)
+        else
+            wx, wy, wz = 0, 0, 0
+        end
 
         totalT = totalT + bestT
         bounces[#bounces + 1] = { pos = bestPos, t = totalT, kind = bestKind }
@@ -1732,7 +1932,7 @@ local function predictTrajectory(pos, vel, floorY, g, now)
     local tAfter = solveFloorTime(curPos.Y, curVel.Y, floorY, g)
     if not tAfter then return nil end
     local landPos = Vector3.new(curPos.X + curVel.X * tAfter, floorY + 0.08, curPos.Z + curVel.Z * tAfter)
-    return landPos, totalT + tAfter, bounces
+    return landPos, totalT + tAfter, bounces, curVel.X, curVel.Z
 end
 
 local function drawRing3D(lines, unitPts, centerPos, radius, color, writeColor)
@@ -1758,7 +1958,7 @@ local function drawRing3D(lines, unitPts, centerPos, radius, color, writeColor)
     end
 end
 
-local function drawArcSegment(lines, startIdx, count, p0, p1, duration, g, color)
+local function drawArcSegment(lines, startIdx, count, p0, p1, duration, g, color, thickness)
     if count <= 0 then return end
     if duration <= 0.01 then
         for k = 1, count do
@@ -1770,6 +1970,7 @@ local function drawArcSegment(lines, startIdx, count, p0, p1, duration, g, color
         end
         return
     end
+    thickness = thickness or 2
     local vyFit = (p1.Y - p0.Y + 0.5 * g * duration * duration) / duration
     local prevScreen, prevVis = WorldToScreen(p0)
     for k = 1, count do
@@ -1788,6 +1989,10 @@ local function drawArcSegment(lines, startIdx, count, p0, p1, duration, g, color
                 line.From = prevScreen
                 line.To = curScreen
                 line.Color = color
+                if arcLineThick[idx] ~= thickness then
+                    line.Thickness = thickness
+                    arcLineThick[idx] = thickness
+                end
                 if not arcLineVisible[idx] then
                     line.Visible = true
                     arcLineVisible[idx] = true
@@ -1810,17 +2015,20 @@ local function evalParabola(fit, t, g)
     return Vector3.new(px, py, pz), Vector3.new(fit.vx, fit.vy0 - g * tau, fit.vz)
 end
 
--- Fits an exact gravity-removed OLS parabola directly to sampled positions
-local function fitParabolaOLS(samples, g)
-    local function runFit(arr)
-        local n = #arr
-        if n < MIN_FIT_SAMPLES then return nil end
-        local tRef = arr[1].t
-        local span = arr[n].t - tRef
-        if span < STAGE1_SPAN then return nil end
+-- Fits an exact gravity-removed OLS parabola without table-copy churn;
+-- automatically strips leading Lerp(-65*dt) corner smear on post-bounce arcs.
+local function fitParabolaOLS(samples, g, isPostBounce)
+    local function runFit(arr, startIdx)
+        local total = #arr
+        local n = total - startIdx + 1
+        if n < CFG.MIN_FIT_SAMPLES then return nil end
+        local tRef = arr[startIdx].t
+        local span = arr[total].t - tRef
+        local minSpan = isPostBounce and CFG.REB_STAGE1_SPAN or CFG.SHOT_STAGE1_SPAN
+        if span < minSpan then return nil end
 
         local sT, sX, sU, sZ = 0, 0, 0, 0
-        for i = 1, n do
+        for i = startIdx, total do
             local dt = arr[i].t - tRef
             local p = arr[i].pos
             sT = sT + dt
@@ -1831,7 +2039,7 @@ local function fitParabolaOLS(samples, g)
         local mT, mX, mU, mZ = sT / n, sX / n, sU / n, sZ / n
 
         local sTT, sTX, sTU, sTZ = 0, 0, 0, 0
-        for i = 1, n do
+        for i = startIdx, total do
             local dt = arr[i].t - tRef
             local p = arr[i].pos
             local d = dt - mT
@@ -1851,14 +2059,14 @@ local function fitParabolaOLS(samples, g)
         local z0 = mZ - vz * mT
 
         local sumSq, firstErr = 0, 0
-        for i = 1, n do
+        for i = startIdx, total do
             local dt = arr[i].t - tRef
             local p = arr[i].pos
             local ex = p.X - (x0 + vx * dt)
             local ey = p.Y - (y0 + vy0 * dt - 0.5 * g * dt * dt)
             local ez = p.Z - (z0 + vz * dt)
             local e2 = ex * ex + ey * ey + ez * ez
-            if i == 1 then
+            if i == startIdx then
                 firstErr = math.sqrt(e2)
             end
             sumSq = sumSq + e2
@@ -1879,21 +2087,113 @@ local function fitParabolaOLS(samples, g)
         }
     end
 
-    local fit = runFit(samples)
+    local total = #samples
+    local baseFit = runFit(samples, 1)
+    if not baseFit then return nil end
+
+    if isPostBounce and total >= 6 then
+        local maxStart = math.min(5, total - CFG.MIN_FIT_SAMPLES)
+        local bestStart = 1
+        local bestFit = baseFit
+        local bestScore = baseFit.rms
+        for sIdx = 2, maxStart do
+            local cand = runFit(samples, sIdx)
+            if cand then
+                local score = cand.rms + 0.008 * (sIdx - 1)
+                if score < bestScore then
+                    bestScore = score
+                    bestStart = sIdx
+                    bestFit = cand
+                end
+            end
+        end
+        if bestStart > 1 and bestFit.rms < baseFit.rms - 0.03 then
+            local drop = bestStart - 1
+            for i = 1, total - drop do
+                samples[i] = samples[i + drop]
+            end
+            for i = total - drop + 1, total do
+                samples[i] = nil
+            end
+            return bestFit
+        end
+        return baseFit
+    end
+
+    if not isPostBounce and total >= 8 then
+        local maxStart = math.min(8, total - 5)
+        local bestStart = 1
+        local bestFit = baseFit
+        local bestScore = baseFit.rms
+        for sIdx = 2, maxStart do
+            local cand = runFit(samples, sIdx)
+            if cand then
+                local score = cand.rms + 0.006 * (sIdx - 1)
+                if score < bestScore then
+                    bestScore = score
+                    bestStart = sIdx
+                    bestFit = cand
+                end
+            end
+        end
+        if bestStart > 1 and bestFit.rms < baseFit.rms - 0.025 then
+            local drop = bestStart - 1
+            for i = 1, total - drop do
+                samples[i] = samples[i + drop]
+            end
+            for i = total - drop + 1, total do
+                samples[i] = nil
+            end
+            return bestFit
+        end
+    end
+
+    local bestStart = 1
+    local bestFit = baseFit
     for _ = 1, 2 do
-        if not fit or #samples < MIN_FIT_SAMPLES + 2 or fit.firstErr <= CORNER_TRIM_THRESH then
+        if not bestFit or (total - bestStart + 1) < CFG.MIN_FIT_SAMPLES + 2 or bestFit.firstErr <= CFG.CORNER_TRIM_THRESH then
             break
         end
-        table.remove(samples, 1)
-        fit = runFit(samples)
+        local cand = runFit(samples, bestStart + 1)
+        if not cand then break end
+        bestStart = bestStart + 1
+        bestFit = cand
     end
-    return fit
+    if bestStart > 1 then
+        local drop = bestStart - 1
+        for i = 1, total - drop do
+            samples[i] = samples[i + drop]
+        end
+        for i = total - drop + 1, total do
+            samples[i] = nil
+        end
+    end
+    return bestFit
 end
 
--- Pure-position tracker: never reads noisy client AssemblyLinearVelocity,
--- detects real bounces from >= 0.50-stud parabola residuals across 2 samples,
--- and stops refitting OLS once Stage 3 is cleanly locked.
-local function updateBallSegment(key, pos, now, g)
+local function triggerBounce(st, pos, now)
+    st.samples = { { t = now, pos = pos } }
+    st.fit = nil
+    st.outlierCount = 0
+    st.segId = st.segId + 1
+    st.bounceCount = st.bounceCount + 1
+    st.lastBounceAt = now
+    st.lastBounceY = pos.Y
+    st.launchQuarantineUntil = 0
+    st.spinSumX = 0
+    st.spinSumY = 0
+    st.spinSumZ = 0
+    st.spinCount = 0
+    st.spinX = 0
+    st.spinY = 0
+    st.spinZ = 0
+    st.prevCFAt = nil
+end
+
+-- Pure-position + live CFrame 3D spin + attribute-flip tracker:
+-- skips hand-release smear, measures real backspin/sidespin/roll,
+-- and keeps sharpening initial shots until Stage 5 approach lock.
+local function updateBallSegment(key, pos, cf, now, g, floorY, attrBounce)
     local st = ballTrack[key]
     if not st then
         st = {
@@ -1903,6 +2203,7 @@ local function updateBallSegment(key, pos, now, g)
             lastPosAt = now,
             segId = 1,
             bounceCount = 0,
+            lastBounceAt = 0,
             lastBounceY = 0,
             fit = nil,
             outlierCount = 0,
@@ -1912,46 +2213,113 @@ local function updateBallSegment(key, pos, now, g)
             midShot = false,
             putback = false,
             hitBoard = false,
+            activeAttr = false,
+            prevHitBoard = false,
+            prevActive = false,
+            launchPos = nil,
+            lastShotMag = nil,
+            targetGoalAddr = nil,
+            launchQuarantineUntil = 0,
+            spinSumX = 0,
+            spinSumY = 0,
+            spinSumZ = 0,
+            spinCount = 0,
+            spinX = 0,
+            spinY = 0,
+            spinZ = 0,
+            prevR = cf and cf.RightVector or nil,
+            prevU = cf and cf.UpVector or nil,
+            prevL = cf and cf.LookVector or nil,
+            prevCFAt = cf and now or nil,
         }
         ballTrack[key] = st
         return st
     end
 
-    local moved = (pos - st.lastPos).Magnitude
+    local prevPos = st.lastPos
+    local moved = (pos - prevPos).Magnitude
     if moved > 0.015 then
         st.lastPos = pos
         st.lastPosAt = now
 
-        if now - st.lastSampleAt >= SAMPLE_INTERVAL then
+        if cf then
+            if st.prevCFAt and now >= (st.launchQuarantineUntil or 0) and st.spinCount < 45 then
+                local wx, wy, wz = extractOmega(st.prevR, st.prevU, st.prevL, cf.RightVector, cf.UpVector, cf.LookVector, now - st.prevCFAt)
+                if wx then
+                    local sc = st.spinCount + 1
+                    st.spinSumX = st.spinSumX + wx
+                    st.spinSumY = st.spinSumY + wy
+                    st.spinSumZ = st.spinSumZ + wz
+                    st.spinCount = sc
+                    st.spinX = st.spinSumX / sc
+                    st.spinY = st.spinSumY / sc
+                    st.spinZ = st.spinSumZ / sc
+                end
+            end
+            st.prevR = cf.RightVector
+            st.prevU = cf.UpVector
+            st.prevL = cf.LookVector
+            st.prevCFAt = now
+        end
+
+        -- Quarantine early hand-release Lerp transient so initial left/right aim isn't skewed
+        if st.bounceCount == 0 and st.launchQuarantineUntil and now < st.launchQuarantineUntil then
+            return st
+        end
+
+        -- Instant attribute-driven bounce (HitBackboard / Active flip) with 0.06s debounce
+        if attrBounce and (now - st.lastBounceAt >= 0.06) then
+            triggerBounce(st, pos, now)
+            st.lastSampleAt = now
+            return st
+        end
+
+        -- Floor bounce trigger so post-floor rebounds lock cleanly
+        if st.fit and (now - st.lastBounceAt >= 0.06)
+            and pos.Y <= floorY + CFG.BALL_RADIUS + 0.50
+            and prevPos.Y <= floorY + CFG.BALL_RADIUS + 0.45
+            and pos.Y > prevPos.Y + 0.04
+            and st.estVy < -2.5 then
+            triggerBounce(st, pos, now)
+            st.lastSampleAt = now
+            return st
+        end
+
+        if now - st.lastSampleAt >= CFG.SAMPLE_INTERVAL then
             st.lastSampleAt = now
 
             if st.fit then
                 local predPos = evalParabola(st.fit, now, g)
-                if (pos - predPos).Magnitude > RESIDUAL_BOUNCE_THRESH then
+                local err = (pos - predPos).Magnitude
+                if err > CFG.HARD_BOUNCE_RESIDUAL and (now - st.lastBounceAt >= 0.06) then
+                    triggerBounce(st, pos, now)
+                    return st
+                elseif err > CFG.SOFT_BOUNCE_RESIDUAL then
                     st.outlierCount = st.outlierCount + 1
-                    if st.outlierCount >= 2 then
-                        st.samples = { { t = now, pos = pos } }
-                        st.fit = nil
-                        st.outlierCount = 0
-                        st.segId = st.segId + 1
-                        st.bounceCount = st.bounceCount + 1
-                        st.lastBounceY = pos.Y
+                    if st.outlierCount >= 2 and (now - st.lastBounceAt >= 0.06) then
+                        triggerBounce(st, pos, now)
                     end
                     return st
                 end
                 st.outlierCount = 0
             end
 
-            local lockedStage3 = (st.fit ~= nil and st.fit.span >= STAGE3_SPAN and st.fit.rms <= 0.25)
-            if not lockedStage3 then
+            local isPostBounce = st.bounceCount >= 1
+            local lockedFinal
+            if isPostBounce then
+                lockedFinal = (st.fit ~= nil and st.fit.span >= CFG.REB_STAGE3_SPAN and st.fit.rms <= 0.10)
+            else
+                lockedFinal = (st.fit ~= nil and ((reboundSmooth.key == key and reboundSmooth.stage >= 5) or st.fit.span >= 1.60))
+            end
+            if not lockedFinal then
                 local samples = st.samples
                 samples[#samples + 1] = { t = now, pos = pos }
-                if #samples > MAX_SEG_SAMPLES then
+                if #samples > CFG.MAX_SEG_SAMPLES then
                     table.remove(samples, 1)
                 end
 
-                if #samples >= MIN_FIT_SAMPLES then
-                    local fit = fitParabolaOLS(samples, g)
+                if #samples >= CFG.MIN_FIT_SAMPLES then
+                    local fit = fitParabolaOLS(samples, g, isPostBounce)
                     if fit then
                         st.fit = fit
                         local _, fVel = evalParabola(fit, now, g)
@@ -1964,7 +2332,7 @@ local function updateBallSegment(key, pos, now, g)
                     local first = samples[1]
                     local newest = samples[#samples]
                     local span = newest.t - first.t
-                    if span >= 0.035 then
+                    if span >= 0.030 then
                         local dp = newest.pos - first.pos
                         local vx = dp.X / span
                         local vz = dp.Z / span
@@ -1979,7 +2347,7 @@ local function updateBallSegment(key, pos, now, g)
                 st.estVy = fVel.Y
             end
         end
-    elseif now - st.lastPosAt > BALL_STALE_SEC then
+    elseif now - st.lastPosAt > CFG.BALL_STALE_SEC then
         st.samples = { { t = now, pos = pos } }
         st.lastSampleAt = now
         st.fit = nil
@@ -1987,9 +2355,32 @@ local function updateBallSegment(key, pos, now, g)
         st.estSpeed = 0
         st.estVy = 0
         st.bounceCount = 0
+        st.lastBounceAt = 0
+        st.launchPos = nil
+        st.lastShotMag = nil
+        st.targetGoalAddr = nil
+        st.launchQuarantineUntil = 0
+        st.spinSumX = 0
+        st.spinSumY = 0
+        st.spinSumZ = 0
+        st.spinCount = 0
+        st.spinX = 0
+        st.spinY = 0
+        st.spinZ = 0
+        st.prevCFAt = nil
     end
 
     return st
+end
+
+local function readTargetGoalAddr(ball)
+    local af = ball:FindFirstChild("Attributes")
+    local gValObj = af and af:FindFirstChild("lastShotGoal")
+    if not gValObj then return nil end
+    local okV, gPart = pcall(_getVal, gValObj)
+    if not (okV and gPart) then return nil end
+    local okA, addr = pcall(_getAddr, gPart)
+    return (okA and addr) or gPart
 end
 
 local function findActiveReboundBall(root, floorY, maxDist, g, now)
@@ -2033,16 +2424,78 @@ local function findActiveReboundBall(root, floorY, maxDist, g, now)
                     if not isCurActive and movedSmall and heightAboveFloor <= 1.15 then
                         trackedShotBalls[key] = nil
                     else
-                        local st = updateBallSegment(key, pos, now, g)
-                        if not st.lastAttrAt or (now - st.lastAttrAt >= 0.05) then
+                        local attrBounce = false
+                        local midShot, putback, hitBoard, activeAttr = false, false, false, false
+                        if stPrev then
+                            local pollAttrs = isCurActive or (not stPrev.lastAttrAt) or (now - stPrev.lastAttrAt >= 0.05)
+                            if pollAttrs then
+                                stPrev.lastAttrAt = now
+                                midShot = readAttr(b, "MidShot") == true
+                                putback = readAttr(b, "Putback") == true
+                                hitBoard = readAttr(b, "HitBackboard") == true
+                                activeAttr = readAttr(b, "Active") == true
+                                if midShot and not stPrev.midShot then
+                                    stPrev.launchPos = pos
+                                    stPrev.lastShotMag = readAttr(b, "LastShotMagnitude")
+                                    stPrev.targetGoalAddr = readTargetGoalAddr(b)
+                                    stPrev.bounceCount = 0
+                                    stPrev.lastBounceAt = 0
+                                    stPrev.launchQuarantineUntil = now + CFG.LAUNCH_QUARANTINE_SEC
+                                    stPrev.samples = {}
+                                    stPrev.fit = nil
+                                    stPrev.outlierCount = 0
+                                    stPrev.segId = stPrev.segId + 1
+                                    stPrev.spinSumX = 0
+                                    stPrev.spinSumY = 0
+                                    stPrev.spinSumZ = 0
+                                    stPrev.spinCount = 0
+                                    stPrev.spinX = 0
+                                    stPrev.spinY = 0
+                                    stPrev.spinZ = 0
+                                    stPrev.prevCFAt = nil
+                                elseif midShot and not stPrev.launchPos then
+                                    stPrev.launchPos = pos
+                                    stPrev.lastShotMag = readAttr(b, "LastShotMagnitude")
+                                    stPrev.targetGoalAddr = readTargetGoalAddr(b)
+                                end
+                                local hbFlipped = (hitBoard and not stPrev.prevHitBoard)
+                                local actFlipped = (activeAttr and not stPrev.prevActive and (pos.Y > floorY + 6.5) and stPrev.fit ~= nil and stPrev.bounceCount == 0)
+                                attrBounce = hbFlipped or actFlipped
+                                stPrev.prevHitBoard = hitBoard
+                                stPrev.prevActive = activeAttr
+                                stPrev.midShot = midShot
+                                stPrev.putback = putback
+                                stPrev.hitBoard = hitBoard
+                                stPrev.activeAttr = activeAttr
+                            else
+                                midShot = stPrev.midShot
+                                putback = stPrev.putback
+                                hitBoard = stPrev.hitBoard
+                                activeAttr = stPrev.activeAttr
+                            end
+                        end
+
+                        local okCF, cf = pcall(_getCFrame, b)
+                        local st = updateBallSegment(key, pos, okCF and cf or nil, now, g, floorY, attrBounce)
+                        if not stPrev then
                             st.lastAttrAt = now
                             st.midShot = readAttr(b, "MidShot") == true
                             st.putback = readAttr(b, "Putback") == true
                             st.hitBoard = readAttr(b, "HitBackboard") == true
+                            st.activeAttr = readAttr(b, "Active") == true
+                            st.prevHitBoard = st.hitBoard
+                            st.prevActive = st.activeAttr
+                            if st.midShot then
+                                st.launchPos = pos
+                                st.lastShotMag = readAttr(b, "LastShotMagnitude")
+                                st.targetGoalAddr = readTargetGoalAddr(b)
+                                st.launchQuarantineUntil = now + CFG.LAUNCH_QUARANTINE_SEC
+                                st.samples = {}
+                            end
+                            midShot = st.midShot
+                            putback = st.putback
+                            hitBoard = st.hitBoard
                         end
-                        local midShot = st.midShot
-                        local putback = st.putback
-                        local hitBoard = st.hitBoard
 
                         local speed = st.estSpeed
                         local vy = st.estVy
@@ -2081,7 +2534,6 @@ local function findActiveReboundBall(root, floorY, maxDist, g, now)
                     end
                 end
             else
-                -- Ball list may be stale if a part was removed; allow refresh next interval
                 rec.lastScanPos = nil
             end
         end
@@ -2203,30 +2655,96 @@ local function renderReboundOverlay(drawBallPos, landPos, bounces, landAtTick, m
         end
     end
 
-    -- 5. Smooth 3D multi-segment parabolic flight arc (diff-based visibility)
+    -- 5. Smooth 3D multi-segment parabolic flight arc (bold post-bounce deflection path)
     local arcEnabled = Toggles.ReboundArc.Value and drawBallPos ~= nil
     if arcEnabled then
         if activeCount >= 2 then
             local b1 = activeBouncesBuf[1]
             local b2 = activeBouncesBuf[2]
             local b1Color = (b1.kind == "rim") and COLOR_RIM or COLOR_BANK
-            drawArcSegment(reboundArcLines, 1, 4, drawBallPos, b1.pos, b1.t, g, COLOR_SHOT)
-            drawArcSegment(reboundArcLines, 5, 4, b1.pos, b2.pos, b2.t - b1.t, g, b1Color)
-            drawArcSegment(reboundArcLines, 9, 4, b2.pos, landPos, tLand - b2.t, g, color)
+            drawArcSegment(reboundArcLines, 1, 5, drawBallPos, b1.pos, b1.t, g, COLOR_SHOT, 2)
+            drawArcSegment(reboundArcLines, 6, 4, b1.pos, b2.pos, b2.t - b1.t, g, b1Color, 3)
+            drawArcSegment(reboundArcLines, 10, 7, b2.pos, landPos, tLand - b2.t, g, color, 3)
         elseif activeCount == 1 then
             local b1 = activeBouncesBuf[1]
-            drawArcSegment(reboundArcLines, 1, 6, drawBallPos, b1.pos, b1.t, g, COLOR_SHOT)
-            drawArcSegment(reboundArcLines, 7, 6, b1.pos, landPos, tLand - b1.t, g, color)
+            drawArcSegment(reboundArcLines, 1, 7, drawBallPos, b1.pos, b1.t, g, COLOR_SHOT, 2)
+            drawArcSegment(reboundArcLines, 8, 9, b1.pos, landPos, tLand - b1.t, g, color, 3)
         else
-            drawArcSegment(reboundArcLines, 1, REBOUND_ARC_SEGS, drawBallPos, landPos, tLand, g, color)
+            drawArcSegment(reboundArcLines, 1, CFG.ARC_SEGS, drawBallPos, landPos, tLand, g, color, 2)
         end
     else
-        for i = 1, REBOUND_ARC_SEGS do
+        for i = 1, CFG.ARC_SEGS do
             if arcLineVisible[i] then
                 reboundArcLines[i].Visible = false
                 arcLineVisible[i] = false
             end
         end
+    end
+
+    -- 5b. 3D floor direction arrow (projects last predicted bounce -> landing spot pre-bounce)
+    local dirLinesOk = (#reboundDirLines == CFG.DIR_SEGS)
+    local aStart, aTip, aLeft, aRight
+    if dirLinesOk then
+        local drewPreBounce = false
+        if activeCount >= 1 then
+            local lastB = activeBouncesBuf[activeCount]
+            local bx = lastB.pos.X
+            local bz = lastB.pos.Z
+            local vx = landPos.X - bx
+            local vz = landPos.Z - bz
+            local dist = math.sqrt(vx * vx + vz * vz)
+            if dist >= 1.5 then
+                local dx, dz = vx / dist, vz / dist
+                local px, pz = -dz, dx
+                local stopBack = math.min(ringRadius * 0.85, dist * 0.35)
+                local wingBack = ringRadius * 0.42
+                local wingSide = ringRadius * 0.32
+                aStart = Vector3.new(bx, landPos.Y, bz)
+                aTip = Vector3.new(landPos.X - dx * stopBack, landPos.Y, landPos.Z - dz * stopBack)
+                aLeft = Vector3.new(aTip.X - dx * wingBack + px * wingSide, landPos.Y, aTip.Z - dz * wingBack + pz * wingSide)
+                aRight = Vector3.new(aTip.X - dx * wingBack - px * wingSide, landPos.Y, aTip.Z - dz * wingBack - pz * wingSide)
+                drewPreBounce = true
+            end
+        end
+        if not drewPreBounce and reboundSmooth.hasLandDir then
+            local dx, dz = reboundSmooth.landDirX, reboundSmooth.landDirZ
+            local px, pz = -dz, dx
+            local shaftLen = ringRadius * 1.45
+            local wingBack = ringRadius * 0.42
+            local wingSide = ringRadius * 0.32
+            aStart = landPos
+            aTip = Vector3.new(landPos.X + dx * shaftLen, landPos.Y, landPos.Z + dz * shaftLen)
+            aLeft = Vector3.new(aTip.X - dx * wingBack + px * wingSide, landPos.Y, aTip.Z - dz * wingBack + pz * wingSide)
+            aRight = Vector3.new(aTip.X - dx * wingBack - px * wingSide, landPos.Y, aTip.Z - dz * wingBack - pz * wingSide)
+        end
+    end
+
+    if aStart and aTip and aLeft and aRight then
+        local sBase, vBase = WorldToScreen(aStart)
+        local sTip, vTip = WorldToScreen(aTip)
+        local sLeft, vLeft = WorldToScreen(aLeft)
+        local sRight, vRight = WorldToScreen(aRight)
+        if vBase and sBase and vTip and sTip and vLeft and sLeft and vRight and sRight then
+            local writeDirColor = (lastDirColor ~= color)
+            local l1, l2, l3 = reboundDirLines[1], reboundDirLines[2], reboundDirLines[3]
+            l1.From = sBase; l1.To = sTip
+            l2.From = sTip;  l2.To = sLeft
+            l3.From = sTip;  l3.To = sRight
+            if writeDirColor then
+                l1.Color = color; l2.Color = color; l3.Color = color
+                lastDirColor = color
+            end
+            if not dirLinesVisible then
+                l1.Visible = true; l2.Visible = true; l3.Visible = true
+                dirLinesVisible = true
+            end
+        elseif dirLinesVisible then
+            for i = 1, CFG.DIR_SEGS do reboundDirLines[i].Visible = false end
+            dirLinesVisible = false
+        end
+    elseif dirLinesVisible then
+        for i = 1, CFG.DIR_SEGS do reboundDirLines[i].Visible = false end
+        dirLinesVisible = false
     end
 
     -- 6. Landing countdown label (write Text/Color only when changed)
@@ -2250,10 +2768,69 @@ local function renderReboundOverlay(drawBallPos, landPos, bounces, landAtTick, m
     end
 end
 
-local function predictFromFit(st, floorY, g, now)
+local function predictFromFit(st, floorY, g, now, isShot)
     if not st or not st.fit then return nil end
     local fitPos, fitVel = evalParabola(st.fit, now, g)
-    return predictTrajectory(fitPos, fitVel, floorY, g, now)
+    local targetHoop = st.targetGoalAddr and hoopByGoalKey[st.targetGoalAddr] or nil
+    local meta = {
+        targetHoop = targetHoop,
+        isInitialShot = isShot and (st.bounceCount == 0),
+        launchPos = st.launchPos,
+        lastShotMag = st.lastShotMag,
+        hasLiveSpin = (st.spinCount >= 4),
+        wx = st.spinX,
+        wy = st.spinY,
+        wz = st.spinZ,
+    }
+    return predictTrajectory(fitPos, fitVel, floorY, g, now, meta)
+end
+
+local function setLandDir(vx, vz)
+    if vx and vz then
+        local spd = math.sqrt(vx * vx + vz * vz)
+        if spd >= 2.0 then
+            reboundSmooth.landDirX = vx / spd
+            reboundSmooth.landDirZ = vz / spd
+            reboundSmooth.hasLandDir = true
+            return
+        end
+    end
+    reboundSmooth.hasLandDir = false
+end
+
+local function estimateFloorY(char, root, now)
+    if reboundSmooth.key then
+        local stAct = ballTrack[reboundSmooth.key]
+        local hp = stAct and stAct.targetGoalAddr and hoopByGoalKey[stAct.targetGoalAddr]
+        if hp and hp.floorY then
+            reboundFloorY = hp.floorY
+            return hp.floorY
+        end
+    end
+    if not reboundFloorY or (now - lastFloorCheckAt >= 1.0 and readAttr(char, "InAir") ~= true) then
+        lastFloorCheckAt = now
+        if cachedFootChar ~= char then
+            cachedFootChar = char
+            cachedFoot = char:FindFirstChild("LeftFoot") or char:FindFirstChild("Left Leg")
+        end
+        local est = nil
+        if cachedFoot then
+            local okP, fPos = pcall(_getPos, cachedFoot)
+            local okS, fSize = pcall(_getSize, cachedFoot)
+            if okP and fPos and okS and fSize then
+                est = fPos.Y - fSize.Y * 0.5 - 0.10
+            else
+                cachedFoot = nil
+            end
+        end
+        if not est then
+            est = root.Position.Y - CFG.GROUND_OFFSET_FROM_HRP
+        end
+        if not reboundFloorY or math.abs(est - reboundFloorY) > 0.8 then
+            reboundFloorY = est
+        end
+    end
+    return reboundFloorY
 end
 
 local function updateReboundHighlight()
@@ -2277,24 +2854,16 @@ local function updateReboundHighlight()
     end
 
     pruneCaches(now)
+    refreshHoops(now)
 
-    -- Lock court floor height strictly when grounded unless player changed floor elevation > 1.0 stud
-    if readAttr(char, "InAir") ~= true then
-        local est = root.Position.Y - GROUND_OFFSET_FROM_HRP
-        if not reboundFloorY or math.abs(est - reboundFloorY) > 1.0 then
-            reboundFloorY = est
-        end
-    elseif not reboundFloorY then
-        reboundFloorY = root.Position.Y - GROUND_OFFSET_FROM_HRP
-    end
-    local floorY = reboundFloorY
+    local floorY = estimateFloorY(char, root, now)
     local g = getGravity(now)
 
     local dt = reboundSmooth.lastAt > 0 and math.max(0.001, math.min(0.1, now - reboundSmooth.lastAt)) or 0.016
     reboundSmooth.lastAt = now
 
-    -- Between 0.018s ball-sample ticks when already tracking a ball, glide smoothly along its fitted parabola
-    if reboundSmooth.key and (now - lastActivePollAt < SAMPLE_INTERVAL) then
+    -- Between 0.010s ball-sample ticks when already tracking a ball, glide smoothly along its fitted parabola
+    if reboundSmooth.key and (now - lastActivePollAt < CFG.SAMPLE_INTERVAL) then
         local stCached = ballTrack[reboundSmooth.key]
         if reboundSmooth.displayLandPos and reboundSmooth.landAtTick then
             local cur = reboundSmooth.displayLandPos
@@ -2340,7 +2909,7 @@ local function updateReboundHighlight()
     lastActivePollAt = now
     local ballPart, pos, st, isShot, ballKey = findActiveReboundBall(root, floorY, Options.ReboundMaxDist.Value, g, now)
     if not ballPart or not st then
-        if reboundSmooth.displayLandPos and reboundSmooth.landAtTick and now - reboundSmooth.lastValidAt <= COAST_GRACE_SEC then
+        if reboundSmooth.displayLandPos and reboundSmooth.landAtTick and now - reboundSmooth.lastValidAt <= CFG.COAST_GRACE_SEC then
             if (now - lastRenderAt >= 0.008) and ensureReboundDrawings() then
                 lastRenderAt = now
                 renderReboundOverlay(reboundSmooth.visualBallPos, reboundSmooth.displayLandPos, reboundSmooth.bounces, reboundSmooth.landAtTick, reboundSmooth.mode, now, g)
@@ -2351,11 +2920,25 @@ local function updateReboundHighlight()
         return
     end
 
+    if st.targetGoalAddr and hoopByGoalKey[st.targetGoalAddr] then
+        floorY = hoopByGoalKey[st.targetGoalAddr].floorY
+        reboundFloorY = floorY
+    end
+
     if not ensureReboundDrawings() then return end
 
+    local isPostBounce = st.bounceCount >= 1
+    local s1Span = isPostBounce and CFG.REB_STAGE1_SPAN or CFG.SHOT_STAGE1_SPAN
+    local s2Span = isPostBounce and CFG.REB_STAGE2_SPAN or CFG.SHOT_STAGE2_SPAN
+    local s3Span = isPostBounce and CFG.REB_STAGE3_SPAN or CFG.SHOT_STAGE3_SPAN
+    local s2Move = isPostBounce and CFG.REB_STAGE2_MOVE or CFG.SHOT_STAGE2_MOVE
+    local s3Move = isPostBounce and CFG.REB_STAGE3_MOVE or CFG.SHOT_STAGE3_MOVE
+    local s2Rms = isPostBounce and 0.16 or 0.25
+    local s3Rms = isPostBounce and 0.11 or 0.18
+
     if ballKey ~= reboundSmooth.key then
-        if not st.fit or st.fit.span < STAGE1_SPAN or st.fit.rms > 0.35 then
-            if reboundSmooth.displayLandPos and reboundSmooth.landAtTick and now - reboundSmooth.lastValidAt <= COAST_GRACE_SEC then
+        if not st.fit or st.fit.span < s1Span or st.fit.rms > 0.35 then
+            if reboundSmooth.displayLandPos and reboundSmooth.landAtTick and now - reboundSmooth.lastValidAt <= CFG.COAST_GRACE_SEC then
                 if now - lastRenderAt >= 0.008 then
                     lastRenderAt = now
                     renderReboundOverlay(reboundSmooth.visualBallPos, reboundSmooth.displayLandPos, reboundSmooth.bounces, reboundSmooth.landAtTick, reboundSmooth.mode, now, g)
@@ -2366,7 +2949,7 @@ local function updateReboundHighlight()
             return
         end
 
-        local rawLandPos, rawTLand, rawBounces = predictFromFit(st, floorY, g, now)
+        local rawLandPos, rawTLand, rawBounces, lvx, lvz = predictFromFit(st, floorY, g, now, isShot)
         if not rawLandPos or not rawTLand then
             hideReboundDrawings()
             return
@@ -2378,10 +2961,11 @@ local function updateReboundHighlight()
         reboundSmooth.stage = 1
         reboundSmooth.targetLandPos = Vector3.new(rawLandPos.X, floorY + 0.08, rawLandPos.Z)
         reboundSmooth.displayLandPos = reboundSmooth.targetLandPos
-        reboundSmooth.easeRate = 10
+        reboundSmooth.easeRate = isPostBounce and 18 or 10
         reboundSmooth.bounces = buildAbsBounces(rawBounces, now)
         reboundSmooth.landAtTick = now + rawTLand
         reboundSmooth.mode = classifyMode(isShot, rawBounces)
+        setLandDir(lvx, lvz)
         reboundSmooth.visualBallPos = nil
     else
         reboundSmooth.lastValidAt = now
@@ -2390,49 +2974,93 @@ local function updateReboundHighlight()
             reboundSmooth.stage = 0
         end
 
-        if reboundSmooth.stage == 0 and st.fit and st.fit.span >= STAGE1_SPAN and st.fit.rms <= 0.35 then
-            local rawLandPos, rawTLand, rawBounces = predictFromFit(st, floorY, g, now)
+        if reboundSmooth.stage == 0 and st.fit and st.fit.span >= s1Span and st.fit.rms <= 0.35 then
+            local rawLandPos, rawTLand, rawBounces, lvx, lvz = predictFromFit(st, floorY, g, now, isShot)
             if rawLandPos and rawTLand then
                 local target = Vector3.new(rawLandPos.X, floorY + 0.08, rawLandPos.Z)
                 reboundSmooth.targetLandPos = target
                 if not reboundSmooth.displayLandPos then
                     reboundSmooth.displayLandPos = target
                 end
-                reboundSmooth.easeRate = 10
+                reboundSmooth.easeRate = isPostBounce and 18 or 12
                 reboundSmooth.bounces = buildAbsBounces(rawBounces, now)
                 reboundSmooth.landAtTick = now + rawTLand
                 reboundSmooth.mode = classifyMode(isShot, rawBounces)
+                setLandDir(lvx, lvz)
                 reboundSmooth.stage = 1
             end
-        elseif reboundSmooth.stage == 1 and st.fit and st.fit.span >= STAGE2_SPAN and st.fit.rms <= 0.30 then
+        elseif reboundSmooth.stage == 1 and st.fit and st.fit.span >= s2Span and st.fit.rms <= s2Rms then
             reboundSmooth.stage = 2
-            local rawLandPos, rawTLand, rawBounces = predictFromFit(st, floorY, g, now)
+            local rawLandPos, rawTLand, rawBounces, lvx, lvz = predictFromFit(st, floorY, g, now, isShot)
             if rawLandPos and rawTLand and reboundSmooth.targetLandPos then
                 local dx = rawLandPos.X - reboundSmooth.targetLandPos.X
                 local dz = rawLandPos.Z - reboundSmooth.targetLandPos.Z
                 local flatDist = math.sqrt(dx * dx + dz * dz)
                 local newMode = classifyMode(isShot, rawBounces)
-                if flatDist > STAGE2_MOVE_THRESH or (newMode ~= reboundSmooth.mode and flatDist > STAGE2_MODE_THRESH) then
+                if flatDist > s2Move or (newMode ~= reboundSmooth.mode and flatDist > CFG.SHOT_STAGE2_MODE) then
                     reboundSmooth.targetLandPos = Vector3.new(rawLandPos.X, floorY + 0.08, rawLandPos.Z)
                     reboundSmooth.bounces = buildAbsBounces(rawBounces, now)
                     reboundSmooth.landAtTick = now + rawTLand
                     reboundSmooth.mode = newMode
-                    reboundSmooth.easeRate = 8
+                    setLandDir(lvx, lvz)
+                    reboundSmooth.easeRate = isPostBounce and 14 or 8
                 end
             end
-        elseif reboundSmooth.stage == 2 and st.fit and st.fit.span >= STAGE3_SPAN and st.fit.rms <= 0.25 then
+        elseif reboundSmooth.stage == 2 and st.fit and st.fit.span >= s3Span and st.fit.rms <= s3Rms then
             reboundSmooth.stage = 3
-            local rawLandPos, rawTLand, rawBounces = predictFromFit(st, floorY, g, now)
+            local rawLandPos, rawTLand, rawBounces, lvx, lvz = predictFromFit(st, floorY, g, now, isShot)
             if rawLandPos and rawTLand and reboundSmooth.targetLandPos then
                 local dx = rawLandPos.X - reboundSmooth.targetLandPos.X
                 local dz = rawLandPos.Z - reboundSmooth.targetLandPos.Z
                 local flatDist = math.sqrt(dx * dx + dz * dz)
-                if flatDist > STAGE3_MOVE_THRESH then
+                local newMode = classifyMode(isShot, rawBounces)
+                if flatDist > s3Move or (not isPostBounce and newMode ~= reboundSmooth.mode) then
                     reboundSmooth.targetLandPos = Vector3.new(rawLandPos.X, floorY + 0.08, rawLandPos.Z)
                     reboundSmooth.bounces = buildAbsBounces(rawBounces, now)
                     reboundSmooth.landAtTick = now + rawTLand
-                    reboundSmooth.mode = classifyMode(isShot, rawBounces)
-                    reboundSmooth.easeRate = 8
+                    reboundSmooth.mode = newMode
+                    setLandDir(lvx, lvz)
+                    reboundSmooth.easeRate = isPostBounce and 12 or 9
+                end
+            end
+        elseif not isPostBounce and reboundSmooth.stage == 3 and st.fit and st.fit.span >= CFG.SHOT_STAGE4_SPAN and st.fit.rms <= 0.14 then
+            reboundSmooth.stage = 4
+            local rawLandPos, rawTLand, rawBounces, lvx, lvz = predictFromFit(st, floorY, g, now, isShot)
+            if rawLandPos and rawTLand and reboundSmooth.targetLandPos then
+                local dx = rawLandPos.X - reboundSmooth.targetLandPos.X
+                local dz = rawLandPos.Z - reboundSmooth.targetLandPos.Z
+                local flatDist = math.sqrt(dx * dx + dz * dz)
+                local newMode = classifyMode(isShot, rawBounces)
+                if flatDist > CFG.SHOT_STAGE4_MOVE or newMode ~= reboundSmooth.mode then
+                    reboundSmooth.targetLandPos = Vector3.new(rawLandPos.X, floorY + 0.08, rawLandPos.Z)
+                    reboundSmooth.bounces = buildAbsBounces(rawBounces, now)
+                    reboundSmooth.landAtTick = now + rawTLand
+                    reboundSmooth.mode = newMode
+                    setLandDir(lvx, lvz)
+                    reboundSmooth.easeRate = 10
+                end
+            end
+        elseif not isPostBounce and (reboundSmooth.stage == 3 or reboundSmooth.stage == 4) and st.fit and st.estVy < -4 and st.fit.rms <= 0.16 then
+            local hp = st.targetGoalAddr and hoopByGoalKey[st.targetGoalAddr] or cachedHoops[1]
+            if hp and hp.rim then
+                local distRim = (pos - hp.rim.center).Magnitude
+                if distRim >= CFG.APPROACH_MIN_DIST and distRim <= CFG.APPROACH_MAX_DIST then
+                    reboundSmooth.stage = 5
+                    local rawLandPos, rawTLand, rawBounces, lvx, lvz = predictFromFit(st, floorY, g, now, isShot)
+                    if rawLandPos and rawTLand and reboundSmooth.targetLandPos then
+                        local dx = rawLandPos.X - reboundSmooth.targetLandPos.X
+                        local dz = rawLandPos.Z - reboundSmooth.targetLandPos.Z
+                        local flatDist = math.sqrt(dx * dx + dz * dz)
+                        local newMode = classifyMode(isShot, rawBounces)
+                        if flatDist > CFG.SHOT_STAGE5_MOVE or newMode ~= reboundSmooth.mode then
+                            reboundSmooth.targetLandPos = Vector3.new(rawLandPos.X, floorY + 0.08, rawLandPos.Z)
+                            reboundSmooth.bounces = buildAbsBounces(rawBounces, now)
+                            reboundSmooth.landAtTick = now + rawTLand
+                            reboundSmooth.mode = newMode
+                            setLandDir(lvx, lvz)
+                            reboundSmooth.easeRate = 14
+                        end
+                    end
                 end
             end
         end
@@ -2476,7 +3104,7 @@ local function updateReboundHighlight()
         lastReboundDebugAt = now
         local spanVal = st.fit and st.fit.span or 0
         local rmsVal = st.fit and st.fit.rms or 0
-        print(string.format("[Rebound] %s seg=%d stg=%d span=%.2f rms=%.3f h=%.1f t=%.2fs b=%d hoops=%d",
+        print(string.format("[Rebound] %s seg=%d stg=%d span=%.2f rms=%.3f h=%.1f t=%.2fs b=%d w=(%.0f,%.0f,%.0f) nW=%d",
             reboundSmooth.mode,
             reboundSmooth.segId,
             reboundSmooth.stage,
@@ -2485,7 +3113,10 @@ local function updateReboundHighlight()
             pos.Y - floorY,
             math.max(0.02, reboundSmooth.landAtTick - now),
             #reboundSmooth.bounces,
-            #cachedHoops))
+            st.spinX or 0,
+            st.spinY or 0,
+            st.spinZ or 0,
+            st.spinCount or 0))
     end
 
     if now - lastRenderAt >= 0.008 then
@@ -2535,6 +3166,9 @@ return {
         cachedBallsFolder = nil
         cachedBalls = {}
         cachedHoops = {}
+        hoopByGoalKey = {}
+        cachedFoot = nil
+        cachedFootChar = nil
         ballTrack = {}
         trackedShotBalls = {}
     end,
@@ -2544,8 +3178,6 @@ end)()
 Library:OnUnload(function()
     running = false
     Toggles.Green:Set(false)
-    Toggles.Boost:Set(false)
-    Toggles.AutoGuard:Set(false)
     Toggles.AutoBumpSteal:Set(false)
     Toggles.ReboundESP:Set(false)
     if greenInputConn then
@@ -2558,13 +3190,13 @@ Library:OnUnload(function()
         keyrelease(82)
         bumpStealPressed = false
     end
-    stopGuard()
     session = nil
     keyLocked[69] = false
     keyLocked[32] = false
     keyUpSince[69] = nil
     keyUpSince[32] = nil
-    clearBoost()
+    Meter.cachedChar = nil
+    Meter.cachedGuis = {}
     cachedLocalChar = nil
     cachedLocalRoot = nil
     cachedLocalAtts = nil
