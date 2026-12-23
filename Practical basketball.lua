@@ -96,7 +96,7 @@ Auto:AddSlider("FreeThrowPercent", {
 Auto:AddToggle("AutoPing", {
     Text = "Auto Ping",
     Default = true,
-    Tooltip = "Keeps exact Release % on normal ping (<=50ms); automatically lowers release on higher ping (100-250ms)",
+    Tooltip = "Only adapts when ping is over 100ms (<=100ms stays locked to exact Release % / Free Throw %)",
 })
 
 Auto:AddSlider("PingCompensator", {
@@ -213,6 +213,16 @@ Auto:AddSlider("PassStealRange", {
     Tooltip = "Maximum horizontal distance from the pass path to trigger R (tune to your Steal rating / Lurker badge)",
 })
 
+Auto:AddSlider("PassStealMaxHeight", {
+    Text = "Pass Max Over Head",
+    Default = 0.5,
+    Min = -1.0,
+    Max = 3.0,
+    Rounding = 1,
+    Suffix = " studs",
+    Tooltip = "Max height above the top of your head to attempt a pass steal (0.0 = top of head, lower = chest-level only)",
+})
+
 Auto:AddSlider("PassStealLead", {
     Text = "Pass Timing Lead",
     Default = 160,
@@ -294,7 +304,8 @@ local Meter = {
 }
 
 local AUTO_PING_REF_RATE = 2.35  -- normal jumpshot normalized fill rate (spans/sec)
-local AUTO_PING_DEADZONE_MS = 50 -- ping <= 50ms stays locked to exact Release % / Free Throw % (zero jitter)
+local AUTO_PING_ACTIVE_MS = 100  -- only adapt Auto Ping when smoothed ping > 100ms (<= 100ms stays locked to Release % / Free Throw %)
+local AUTO_PING_BASE_MS = 50     -- normal-server baseline RTT subtracted once active (> 100ms) so 200-250ms hits ~50% / ~39%
 local AUTO_PING_SCALE = 1.00     -- RTT compensation factor above the normal-ping deadzone
 local FREE_THROW_MAX_RATE = 1.45 -- normalized fill rate (spans/sec) below which a shot is treated as a Free Throw
 
@@ -793,8 +804,8 @@ local function isFreeThrowChar(char)
 end
 
 local function extraPingLeadSec(ping)
-    if type(ping) ~= "number" or ping <= AUTO_PING_DEADZONE_MS then return 0 end
-    return AUTO_PING_SCALE * (ping - AUTO_PING_DEADZONE_MS) / 1000
+    if type(ping) ~= "number" or ping <= AUTO_PING_ACTIVE_MS then return 0 end
+    return AUTO_PING_SCALE * (ping - AUTO_PING_BASE_MS) / 1000
 end
 
 local function releaseThreshold(ping, profile, isFreeThrow)
@@ -1313,6 +1324,9 @@ local PassSteal = (function()
     local lastFolderAt = 0
     local cachedBalls = {}
     local lastBallListAt = 0
+    local cachedHeadChar = nil
+    local cachedHead = nil
+    local cachedHeadHalfY = 0.6
     local currentHolders = {}
     local lastHolder = {} -- [ballKey] = { model, name, team, court, pos, at, anim, action }
     local ballState = {}  -- [ballKey] = flight tracking state
@@ -1428,35 +1442,38 @@ local PassSteal = (function()
         local tRef = samples[1].t
         local span = samples[n].t - tRef
         if n >= 3 and span >= 0.025 then
-            local sT, sX, sY, sZ = 0, 0, 0, 0
+            local sT, sX, sU, sZ = 0, 0, 0, 0
             for i = 1, n do
                 local s = samples[i]
                 local dt = s.t - tRef
+                local u = s.y + 0.5 * GRAVITY * dt * dt
                 sT = sT + dt
                 sX = sX + s.x
-                sY = sY + s.y
+                sU = sU + u
                 sZ = sZ + s.z
             end
-            local mT, mX, mY, mZ = sT / n, sX / n, sY / n, sZ / n
-            local sTT, sTX, sTY, sTZ = 0, 0, 0, 0
+            local mT, mX, mU, mZ = sT / n, sX / n, sU / n, sZ / n
+            local sTT, sTX, sTU, sTZ = 0, 0, 0, 0
             for i = 1, n do
                 local s = samples[i]
-                local d = (s.t - tRef) - mT
+                local dt = s.t - tRef
+                local u = s.y + 0.5 * GRAVITY * dt * dt
+                local d = dt - mT
                 sTT = sTT + d * d
                 sTX = sTX + d * (s.x - mX)
-                sTY = sTY + d * (s.y - mY)
+                sTU = sTU + d * (u - mU)
                 sTZ = sTZ + d * (s.z - mZ)
             end
             if sTT <= 1e-6 then return false end
-            local vx, vy, vz = sTX / sTT, sTY / sTT, sTZ / sTT
+            local vx, vy, vz = sTX / sTT, sTU / sTT, sTZ / sTT
             local fx = mX - vx * mT
-            local fy = mY - vy * mT
+            local fy = mU - vy * mT
             local fz = mZ - vz * mT
             return true, vx, vy, vz, fx, fy, fz, tRef, n
         elseif n == 2 and span >= 0.008 then
             local s1, s2 = samples[1], samples[2]
             local vx = (s2.x - s1.x) / span
-            local vy = (s2.y - s1.y) / span
+            local vy = (s2.y - s1.y + 0.5 * GRAVITY * span * span) / span
             local vz = (s2.z - s1.z) / span
             return true, vx, vy, vz, s1.x, s1.y, s1.z, tRef, 2
         end
@@ -1550,6 +1567,22 @@ local PassSteal = (function()
         local laneRange = Options.PassStealRange.Value
         local triggerT = (pingMs() / 1000) * 0.95 + (Options.PassStealLead.Value / 1000)
         local floorY = myPos.Y - FLOOR_OFFSET
+        if char ~= cachedHeadChar or not cachedHead then
+            cachedHeadChar = char
+            cachedHead = char:FindFirstChild("Head")
+            if cachedHead then
+                local okHS, hs = pcall(_getSize, cachedHead)
+                cachedHeadHalfY = (okHS and hs) and (hs.Y * 0.5) or 0.6
+            else
+                cachedHeadHalfY = 0.6
+            end
+        end
+        local okHead, headPos = false, nil
+        if cachedHead then
+            okHead, headPos = pcall(_getPos, cachedHead)
+        end
+        local headTopY = (okHead and headPos) and (headPos.Y + cachedHeadHalfY) or (myPos.Y + 2.5)
+        local maxStealY = headTopY + Options.PassStealMaxHeight.Value
         local bestBall = nil
 
         for i = 1, #balls do
@@ -1723,8 +1756,9 @@ local PassSteal = (function()
                         local evalT = math.min(now, st.lastMoveAt + 0.06)
                         local tau = evalT - st.fitRefT
                         local estBx = st.fx + st.vx * tau
-                        local estBy = st.fy + st.vy * tau
+                        local estBy = st.fy + st.vy * tau - 0.5 * GRAVITY * tau * tau
                         local estBz = st.fz + st.vz * tau
+                        local vyNow = st.vy - GRAVITY * tau
                         local rx = estBx - myPos.X
                         local rz = estBz - myPos.Z
                         local curDist = math.sqrt(rx * rx + rz * rz)
@@ -1740,21 +1774,22 @@ local PassSteal = (function()
                                 local minHorizDist = math.sqrt(cx * cx + cz * cz)
                                 if minHorizDist <= laneRange and tCPA <= triggerT then
                                     -- Vertical height check at tCPA (with single floor bounce reflection for bounce passes)
-                                    local predY = estBy + st.vy * tCPA - 0.5 * 20 * tCPA * tCPA
-                                    if st.vy < -4 then
+                                    local predY = estBy + vyNow * tCPA - 0.5 * GRAVITY * tCPA * tCPA
+                                    if vyNow < -4 then
                                         local dyFloor = estBy - (floorY + BALL_RADIUS)
-                                        local disc = st.vy * st.vy + 2 * GRAVITY * dyFloor
+                                        local disc = vyNow * vyNow + 2 * GRAVITY * dyFloor
                                         if disc >= 0 then
-                                            local tFloor = (st.vy + math.sqrt(disc)) / GRAVITY
+                                            local tFloor = (vyNow + math.sqrt(disc)) / GRAVITY
                                             if tFloor > 0.01 and tFloor < tCPA then
-                                                local vyHit = st.vy - GRAVITY * tFloor
+                                                local vyHit = vyNow - GRAVITY * tFloor
                                                 local vyAfter = -vyHit * BOUNCE_REST
                                                 local remT = tCPA - tFloor
                                                 predY = (floorY + BALL_RADIUS) + vyAfter * remT - 0.5 * GRAVITY * remT * remT
                                             end
                                         end
                                     end
-                                    if predY >= floorY - 0.5 and predY <= myPos.Y + 4.5 then
+                                    local tooHighNow = (bPos.Y > maxStealY + 1.2 and vyNow > -6)
+                                    if (not tooHighNow) and predY >= floorY - 0.5 and predY <= maxStealY then
                                         if not bestBall or tCPA < bestBall.tCPA then
                                             bestBall = {
                                                 st = st,
@@ -1762,6 +1797,7 @@ local PassSteal = (function()
                                                 minDist = minHorizDist,
                                                 curDist = curDist,
                                                 predY = predY,
+                                                overHead = predY - headTopY,
                                                 speed = math.sqrt(hSpeedSq),
                                                 nFit = st.sampleCount,
                                             }
@@ -1802,9 +1838,9 @@ local PassSteal = (function()
         passStealPressed = false
 
         if Toggles.DebugGreen.Value then
-            print(string.format("[PassSteal] press R passer=%s (%s) dMin=%.2f cur=%.2f tCPA=%.0fms trig=%.0fms spd=%.1f y=%.2f n=%d",
+            print(string.format("[PassSteal] press R passer=%s (%s) dMin=%.2f cur=%.2f tCPA=%.0fms trig=%.0fms spd=%.1f y=%.2f overH=%.2f n=%d",
                 tostring(st.passerName), tostring(st.passReason), bestBall.minDist, bestBall.curDist,
-                bestBall.tCPA * 1000, triggerT * 1000, bestBall.speed, bestBall.predY, bestBall.nFit))
+                bestBall.tCPA * 1000, triggerT * 1000, bestBall.speed, bestBall.predY, bestBall.overHead, bestBall.nFit))
         end
     end
 
@@ -1823,6 +1859,9 @@ local PassSteal = (function()
             end
             cachedBallsFolder = nil
             cachedBalls = {}
+            cachedHeadChar = nil
+            cachedHead = nil
+            cachedHeadHalfY = 0.6
             currentHolders = {}
             lastHolder = {}
             ballState = {}
