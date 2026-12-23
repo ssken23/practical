@@ -175,6 +175,54 @@ Auto:AddSlider("BumpStealCooldown", {
     Tooltip = "Minimum time between automatic R presses",
 })
 
+Auto:AddDivider()
+
+Auto:AddToggle("AutoPassSteal", {
+    Text = "Auto Pass Steal",
+    Default = false,
+    Tooltip = "Automatically presses R to intercept opponent passes entering your lane (ignores teammate passes)",
+}):AddKeyPicker("AutoPassStealKey", {
+    Mode = "Toggle",
+    Text = "Auto Pass Steal",
+    Popup = { "Toggle" },
+})
+
+Auto:AddToggle("PassStealRequireGuard", {
+    Text = "Pass Require Guard (G)",
+    Default = false,
+    Tooltip = "Only auto-intercept opponent passes while guarding (holding G)",
+})
+
+Auto:AddSlider("PassStealRange", {
+    Text = "Pass Lane Range",
+    Default = 5.0,
+    Min = 2.0,
+    Max = 10.0,
+    Rounding = 1,
+    Suffix = " studs",
+    Tooltip = "Maximum horizontal distance from the pass path to trigger R (tune to your Steal rating / Lurker badge)",
+})
+
+Auto:AddSlider("PassStealLead", {
+    Text = "Pass Timing Lead",
+    Default = 160,
+    Min = 0,
+    Max = 260,
+    Rounding = 0,
+    Suffix = " ms",
+    Tooltip = "How early before the pass reaches your body to press R (live ping is added automatically; ~160ms hits clean catch)",
+})
+
+Auto:AddSlider("PassStealCooldown", {
+    Text = "Pass Steal Cooldown",
+    Default = 0.75,
+    Min = 0.2,
+    Max = 3.0,
+    Rounding = 2,
+    Suffix = " s",
+    Tooltip = "Minimum time between automatic pass-steal R presses",
+})
+
 Visuals:AddToggle("ReboundESP", {
     Text = "Rebound Highlight",
     Default = false,
@@ -212,16 +260,20 @@ Visuals:AddSlider("ReboundMaxDist", {
 })
 
 local Meter = {
-    defaultProfile = { start = 0.00, peak = 1.00 }, -- "None" and standard -Y meters
-    horizProfile = { start = 0.00, peak = 0.93 },   -- fallback for rot=0 horizontal meters
+    defaultProfile = { start = 0.00, peak = 1.00, axis = "-y" }, -- "None" and standard -Y meters
+    horizProfile = { start = 0.00, peak = 0.93, axis = "+x" },   -- fallback for rot=0 horizontal meters
     profiles = {
-        VerticalMeter = { start = 0.29, peak = 1.467 }, -- original proven Vertical range
-        FunnelMeter   = { start = 0.00, peak = 1.00 },
-        Funnel2Meter  = { start = 0.00, peak = 1.00 },
-        PillMeter     = { start = 0.00, peak = 1.00 },
-        ArrowMeter    = { start = 0.00, peak = 1.00 },
-        TubeMeter     = { start = 0.00, peak = 0.93 },
-        DiamondMeter  = { start = 0.00, peak = 0.93 },
+        VerticalMeter = { start = 0.25, peak = 1.49, axis = "-y" }, -- rot=-50 visual tilt, fills along -Y
+        FunnelMeter   = { start = 0.00, peak = 1.00, axis = "-y" },
+        Funnel2Meter  = { start = 0.00, peak = 1.00, axis = "-y" },
+        PillMeter     = { start = 0.00, peak = 1.00, axis = "-y" },
+        ArrowMeter    = { start = 0.00, peak = 1.00, axis = "-y" },
+        BatMeter      = { start = 0.00, peak = 1.00, axis = "-y" },
+        RocketMeter   = { start = 0.00, peak = 0.93, axis = "-y" },
+        HoopMeter     = { start = 0.00, peak = 1.00, axis = "+y" },
+        TubeMeter     = { start = 0.00, peak = 0.93, axis = "+x" },
+        DiamondMeter  = { start = 0.00, peak = 0.93, axis = "+x" },
+        RobloxMeter   = { start = 0.00, peak = 0.93, axis = "+x" },
     },
     hrpNames = { "VerticalMeter", "FunnelMeter", "Funnel2Meter", "PillMeter", "ArrowMeter", "BatMeter", "RocketMeter" },
     headNames = { "TubeMeter", "DiamondMeter", "HoopMeter", "RobloxMeter" },
@@ -360,13 +412,21 @@ local function readMeterOffset(offset)
     return mx, my
 end
 
-local function projectMeter(mx, my, rot)
-    if rot == 270 or rot == -90 then return -my end
-    if rot == 0 or rot == 360 then return mx end
-    if rot == 90 or rot == -270 then return my end
-    if rot == 180 or rot == -180 then return -mx end
-    local rad = math.rad(rot or 270)
-    return mx * math.cos(rad) + my * math.sin(rad)
+local function meterAxis(rot, explicitAxis)
+    if explicitAxis then return explicitAxis end
+    local r = ((rot or 270) % 360 + 360) % 360
+    if r >= 315 or r < 45 then return "+x" end
+    if r >= 45 and r < 135 then return "+y" end
+    if r >= 135 and r < 225 then return "-x" end
+    return "-y"
+end
+
+local function projectMeter(mx, my, axis)
+    if axis == "-y" then return -my end
+    if axis == "+y" then return my end
+    if axis == "+x" then return mx end
+    if axis == "-x" then return -mx end
+    return -my
 end
 
 local function findActiveMeter(char)
@@ -415,7 +475,7 @@ local function ball(char, atts)
     if not mx then return end
     local rot = readAttr(char, "meterRotation")
     if type(rot) ~= "number" then rot = 270 end
-    return projectMeter(mx, my, rot), rot
+    return mx, my, rot
 end
 
 local BUMP_ACTION_PATTERNS = { "bumping", "pushing", "blowbypush", "pickingup" }
@@ -834,7 +894,7 @@ local function beginSession(key)
         moving = false,
         sawBelow = false,
         lastP = nil,
-        lastRot = nil,
+        lastAxis = nil,
         lastChangeAt = nil,
         previousChangeP = nil,
         previousChangeAt = nil,
@@ -884,9 +944,9 @@ local function stepSession()
         end
     end
 
-    local p, rot = ball(s.char, s.atts)
+    local mx, my, rot = ball(s.char, s.atts)
 
-    if p == nil then
+    if mx == nil then
         -- Wall clock, not frame count: a slow machine gets the same
         -- grace period as a fast one before the session is dropped.
         if s.moving or elapsed > 1.5 then
@@ -898,14 +958,29 @@ local function stepSession()
         return
     end
 
-    if not s.meterName and (rot == 0 or rot == 360) and s.profile == Meter.defaultProfile then
-        s.profile = Meter.horizProfile
-        s.threshold = releaseThreshold(s.ping, s.profile)
-        s.span = math.abs(s.profile.peak - s.profile.start)
+    if not s.meterName then
+        local inferred = nil
+        if rot == -50 then
+            inferred = Meter.profiles.VerticalMeter
+        elseif rot == 90 or rot == -270 then
+            inferred = Meter.profiles.HoopMeter
+        elseif rot == 0 or rot == 360 then
+            inferred = Meter.horizProfile
+        elseif rot == 270 or rot == -90 then
+            inferred = Meter.defaultProfile
+        end
+        if inferred and inferred ~= s.profile then
+            s.profile = inferred
+            s.threshold = releaseThreshold(s.ping, inferred)
+            s.span = math.abs(inferred.peak - inferred.start)
+        end
     end
 
-    local rotChanged = s.lastRot ~= nil and rot ~= s.lastRot
-    s.lastRot = rot
+    local axis = meterAxis(rot, (s.meterName and Meter.profiles[s.meterName]) and s.profile.axis or nil)
+    local p = projectMeter(mx, my, axis)
+
+    local axisChanged = s.lastAxis ~= nil and axis ~= s.lastAxis
+    s.lastAxis = axis
 
     local previous = s.lastP
     s.lastP = p
@@ -918,7 +993,7 @@ local function stepSession()
         end
     end
 
-    if rotChanged then
+    if axisChanged then
         resetRamp(s, p, now)
         previous = nil
     end
@@ -1093,6 +1168,553 @@ task.spawn(function()
         task.wait(Toggles.AutoBumpSteal.Value and 0.03 or 0.20)
     end
 end)
+
+------------------------------------------------------------------
+-- Auto Pass Steal (Opponent-Only Passing Lane Interception)
+--
+-- Continuously tracks basketball holders and ball flight velocity,
+-- strictly verifies that the passer is on an opposing valid team
+-- on the same court (never teammates, Team 0, shots, rebounds, or
+-- fake passes), then fires R via ping-compensated CPA timing.
+------------------------------------------------------------------
+
+local PassSteal = (function()
+    local PASS_ANIM_PATTERNS = {
+        "overheadpass",
+        "chestpass",
+        "bouncepass",
+        "flashypass",
+        "jumppass",
+        "lobpass",
+        "onehandedpass",
+        "passlooseball",
+    }
+    local GRAVITY = 45
+    local FLOOR_OFFSET = 4.18
+    local BALL_RADIUS = 0.7
+    local BOUNCE_REST = 0.78
+
+    local cachedBallsFolder = nil
+    local lastFolderAt = 0
+    local cachedBalls = {}
+    local lastBallListAt = 0
+    local currentHolders = {}
+    local lastHolder = {} -- [ballKey] = { model, name, team, court, pos, at, anim, action }
+    local ballState = {}  -- [ballKey] = flight tracking state
+    local validSet = {}
+    local lastPruneAt = 0
+    local lastPassStealAt = 0
+    local passStealPressed = false
+    local passIdSeq = 0
+
+    local function isValidTeam(t)
+        if type(t) == "number" then
+            return t ~= 0
+        elseif type(t) == "string" then
+            return t ~= "" and t ~= "0" and t ~= "None"
+        end
+        return false
+    end
+
+    local function isOpponent(myTeam, myCourt, otherModel)
+        if not isValidTeam(myTeam) then return false end
+        local theirTeam = readAttr(otherModel, "Team")
+        if not isValidTeam(theirTeam) then return false end
+        if theirTeam == myTeam then return false end
+        if type(myCourt) == "number" and myCourt ~= 0 then
+            local theirCourt = readAttr(otherModel, "CourtNumber")
+            if type(theirCourt) == "number" and theirCourt ~= 0 and theirCourt ~= myCourt then
+                return false
+            end
+        end
+        return true
+    end
+
+    local function isSameTeamModel(myTeam, myCourt, otherModel)
+        if not isValidTeam(myTeam) then return false end
+        local theirTeam = readAttr(otherModel, "Team")
+        if theirTeam ~= myTeam then return false end
+        if type(myCourt) == "number" and myCourt ~= 0 then
+            local theirCourt = readAttr(otherModel, "CourtNumber")
+            if type(theirCourt) == "number" and theirCourt ~= 0 and theirCourt ~= myCourt then
+                return false
+            end
+        end
+        return true
+    end
+
+    local function isFakePassAnim(anim)
+        if type(anim) ~= "string" or anim == "" then return false end
+        return string.find(string.lower(anim), "fake", 1, true) ~= nil
+    end
+
+    local function isPassAnim(anim)
+        if type(anim) ~= "string" or anim == "" then return false end
+        if isFakePassAnim(anim) then return false end
+        return matchesAny(anim, PASS_ANIM_PATTERNS)
+    end
+
+    local function isShotActionStr(action)
+        if type(action) ~= "string" or action == "" then return false end
+        return matchesAny(action, SHOT_ACTIONS)
+    end
+
+    local function getBalls(now)
+        if not cachedBallsFolder or (now - lastFolderAt >= 5.0) then
+            lastFolderAt = now
+            cachedBallsFolder = Workspace:FindFirstChild("Basketballs")
+        end
+        if not cachedBallsFolder then
+            if #cachedBalls > 0 then cachedBalls = {} end
+            return cachedBalls
+        end
+        if #cachedBalls > 0 and (now - lastBallListAt < 1.0) then
+            return cachedBalls
+        end
+        lastBallListAt = now
+        local list = {}
+        local children = cachedBallsFolder:GetChildren()
+        for i = 1, #children do
+            local b = children[i]
+            local okA, addr = pcall(_getAddr, b)
+            list[i] = { part = b, key = (okA and addr) or b }
+        end
+        cachedBalls = list
+        return cachedBalls
+    end
+
+    local function clearFlight(st)
+        st.inFlight = false
+        st.isOpponentPass = false
+        st.releaseAt = 0
+        st.releasePos = nil
+        st.passerName = nil
+        st.passReason = nil
+        st.samples = {}
+        st.vx = 0
+        st.vy = 0
+        st.vz = 0
+        st.fx = 0
+        st.fy = 0
+        st.fz = 0
+        st.fitRefT = 0
+        st.fitReady = false
+        st.sampleCount = 0
+    end
+
+    local function fitPassOLS(samples)
+        local n = #samples
+        if n < 2 then return false end
+        local tEnd = samples[n].t
+        while #samples > 2 and (tEnd - samples[1].t) > 0.18 do
+            table.remove(samples, 1)
+        end
+        n = #samples
+        local tRef = samples[1].t
+        local span = samples[n].t - tRef
+        if n >= 3 and span >= 0.025 then
+            local sT, sX, sY, sZ = 0, 0, 0, 0
+            for i = 1, n do
+                local s = samples[i]
+                local dt = s.t - tRef
+                sT = sT + dt
+                sX = sX + s.x
+                sY = sY + s.y
+                sZ = sZ + s.z
+            end
+            local mT, mX, mY, mZ = sT / n, sX / n, sY / n, sZ / n
+            local sTT, sTX, sTY, sTZ = 0, 0, 0, 0
+            for i = 1, n do
+                local s = samples[i]
+                local d = (s.t - tRef) - mT
+                sTT = sTT + d * d
+                sTX = sTX + d * (s.x - mX)
+                sTY = sTY + d * (s.y - mY)
+                sTZ = sTZ + d * (s.z - mZ)
+            end
+            if sTT <= 1e-6 then return false end
+            local vx, vy, vz = sTX / sTT, sTY / sTT, sTZ / sTT
+            local fx = mX - vx * mT
+            local fy = mY - vy * mT
+            local fz = mZ - vz * mT
+            return true, vx, vy, vz, fx, fy, fz, tRef, n
+        elseif n == 2 and span >= 0.008 then
+            local s1, s2 = samples[1], samples[2]
+            local vx = (s2.x - s1.x) / span
+            local vy = (s2.y - s1.y) / span
+            local vz = (s2.z - s1.z) / span
+            return true, vx, vy, vz, s1.x, s1.y, s1.z, tRef, 2
+        end
+        return false
+    end
+
+    local function pruneCaches(now)
+        if now - lastPruneAt < 10.0 then return end
+        lastPruneAt = now
+        for k in pairs(validSet) do validSet[k] = nil end
+        for i = 1, #cachedBalls do
+            validSet[cachedBalls[i].key] = true
+        end
+        for k in pairs(ballState) do
+            if not validSet[k] then ballState[k] = nil end
+        end
+        for k in pairs(lastHolder) do
+            if not validSet[k] then lastHolder[k] = nil end
+        end
+        for k in pairs(validSet) do validSet[k] = nil end
+    end
+
+    local function stepPassSteal()
+        if not Toggles.AutoPassSteal.Value then return end
+        local now = tick()
+        local char, root, atts = liveCharAndRoot(now)
+        if not root then return end
+
+        local myTeam = readAttr(char, "Team")
+        local myCourt = readAttr(char, "CourtNumber")
+        local myPos = nil
+        local okMyPos, pVal = pcall(_getPos, root)
+        if okMyPos and pVal then
+            myPos = pVal
+        else
+            return
+        end
+
+        local myVelX, myVelZ = 0, 0
+        local okMyVel, mv = pcall(_getVel, root)
+        if okMyVel and mv then
+            myVelX = mv.X
+            myVelZ = mv.Z
+        end
+
+        -- 1. Scan current ball holders from Characters
+        for k in pairs(currentHolders) do currentHolders[k] = nil end
+        local teammateHasBall = hasBall(char, atts)
+        local chars = getCachedCharacters(now)
+        for i = 1, #chars do
+            local model = chars[i]
+            if model.Name ~= "InvisCharacter" then
+                local entry = getCharParts(model, now)
+                local holderObj = entry.atts and entry.atts:FindFirstChild("Basketball")
+                if holderObj then
+                    local okVal, ballPart = pcall(_getVal, holderObj)
+                    if okVal and ballPart then
+                        local okA, addr = pcall(_getAddr, ballPart)
+                        local key = (okA and addr) or ballPart
+                        currentHolders[key] = model
+                        local hPos = nil
+                        if entry.root then
+                            local okHP, hp = pcall(_getPos, entry.root)
+                            if okHP and hp then hPos = hp end
+                        end
+                        local rec = lastHolder[key]
+                        if not rec then
+                            rec = {}
+                            lastHolder[key] = rec
+                        end
+                        rec.model = model
+                        rec.name = entry.name
+                        rec.team = readAttr(model, "Team")
+                        rec.court = readAttr(model, "CourtNumber")
+                        rec.pos = hPos
+                        rec.at = now
+                        rec.anim = readAttr(model, "BaseAnimation")
+                        rec.action = readAttr(model, "Action")
+                    end
+                    if entry.name ~= LocalPlayerName and isSameTeamModel(myTeam, myCourt, model) then
+                        teammateHasBall = true
+                    end
+                end
+            end
+        end
+
+        -- 2. Track every basketball and evaluate CPA on verified opponent passes
+        local balls = getBalls(now)
+        pruneCaches(now)
+
+        local laneRange = Options.PassStealRange.Value
+        local triggerT = (pingMs() / 1000) * 0.95 + (Options.PassStealLead.Value / 1000)
+        local floorY = myPos.Y - FLOOR_OFFSET
+        local bestBall = nil
+
+        for i = 1, #balls do
+            local rec = balls[i]
+            local b = rec.part
+            local key = rec.key
+            local st = ballState[key]
+            if not st then
+                st = {
+                    wasHeld = false,
+                    inFlight = false,
+                    isOpponentPass = false,
+                    passId = 0,
+                    firedPassId = -1,
+                    releaseAt = 0,
+                    releasePos = nil,
+                    passerName = nil,
+                    passReason = nil,
+                    lastMovePos = nil,
+                    lastMoveAt = 0,
+                    samples = {},
+                    vx = 0,
+                    vy = 0,
+                    vz = 0,
+                    fx = 0,
+                    fy = 0,
+                    fz = 0,
+                    fitRefT = 0,
+                    fitReady = false,
+                    sampleCount = 0,
+                }
+                ballState[key] = st
+            end
+
+            local holderModel = currentHolders[key]
+            if holderModel then
+                st.wasHeld = true
+                clearFlight(st)
+                local okHP, hbp = pcall(_getPos, b)
+                if okHP and hbp then
+                    st.lastMovePos = hbp
+                    st.lastMoveAt = now
+                end
+            else
+                local okBP, bPos = pcall(_getPos, b)
+                if okBP and bPos then
+                    local midShot = readAttr(b, "MidShot") == true
+                    local hitBoard = readAttr(b, "HitBackboard") == true
+                    local putback = readAttr(b, "Putback") == true
+
+                    -- Transition: held -> unheld (start of new release/pass)
+                    local fromHeld = st.wasHeld
+                    if fromHeld then
+                        st.wasHeld = false
+                        st.inFlight = true
+                        passIdSeq = passIdSeq + 1
+                        st.passId = passIdSeq
+                        st.releaseAt = now
+                        st.releasePos = bPos
+                        st.isOpponentPass = false
+                        st.passerName = nil
+                        st.passReason = nil
+                        st.samples = { { t = now, x = bPos.X, y = bPos.Y, z = bPos.Z } }
+                        st.lastMovePos = bPos
+                        st.lastMoveAt = now
+                        st.fitReady = false
+                        st.sampleCount = 1
+                        st.vx, st.vy, st.vz = 0, 0, 0
+
+                        if not midShot and not hitBoard and not putback then
+                            local holder = lastHolder[key]
+                            if holder and holder.model and (now - holder.at <= 0.50) then
+                                if isOpponent(myTeam, myCourt, holder.model) then
+                                    local hAction = holder.action
+                                    local hAnim = holder.anim
+                                    if hAction ~= "Dropping" and not isShotActionStr(hAction) and not isFakePassAnim(hAnim) then
+                                        st.isOpponentPass = true
+                                        st.passerName = holder.name
+                                        st.passReason = "holder:" .. tostring(hAnim or hAction or "?")
+                                    end
+                                end
+                            end
+                        end
+                    else
+                        local moved = false
+                        if st.lastMovePos then
+                            local dx = bPos.X - st.lastMovePos.X
+                            local dy = bPos.Y - st.lastMovePos.Y
+                            local dz = bPos.Z - st.lastMovePos.Z
+                            if (dx * dx + dy * dy + dz * dz) > 0.0025 then
+                                moved = true
+                            end
+                        else
+                            moved = true
+                        end
+                        if moved then
+                            st.lastMovePos = bPos
+                            st.lastMoveAt = now
+                            local smp = st.samples
+                            smp[#smp + 1] = { t = now, x = bPos.X, y = bPos.Y, z = bPos.Z }
+                            while #smp > 8 or (#smp > 2 and (now - smp[1].t) > 0.20) do
+                                table.remove(smp, 1)
+                            end
+                            local okFit, vx, vy, vz, fx, fy, fz, tRef, nFit = fitPassOLS(smp)
+                            if okFit then
+                                st.vx, st.vy, st.vz = vx, vy, vz
+                                st.fx, st.fy, st.fz = fx, fy, fz
+                                st.fitRefT = tRef
+                                st.fitReady = true
+                                st.sampleCount = nFit
+                            end
+                        end
+
+                        local hSpeedSq = st.vx * st.vx + st.vz * st.vz
+                        if (not st.inFlight) and st.fitReady and hSpeedSq >= 324 and not midShot and not hitBoard and not putback then
+                            st.inFlight = true
+                            passIdSeq = passIdSeq + 1
+                            st.passId = passIdSeq
+                            st.releaseAt = now
+                            st.releasePos = bPos
+                            st.isOpponentPass = false
+                            st.passerName = nil
+                            st.passReason = nil
+
+                            local holder = lastHolder[key]
+                            if (not holder) and isValidTeam(myTeam) then
+                                -- Fallback only if toggled ON mid-flight: require an opponent pass anim near release & no teammate near release
+                                local oppPasser = nil
+                                local mateNear = false
+                                for ci = 1, #chars do
+                                    local m = chars[ci]
+                                    if m.Name ~= "InvisCharacter" then
+                                        local e = getCharParts(m, now)
+                                        if e.root then
+                                            local okEP, ep = pcall(_getPos, e.root)
+                                            if okEP and ep then
+                                                local rdx = ep.X - bPos.X
+                                                local rdz = ep.Z - bPos.Z
+                                                local rDist = math.sqrt(rdx * rdx + rdz * rdz)
+                                                if isSameTeamModel(myTeam, myCourt, m) and rDist <= 12.0 then
+                                                    mateNear = true
+                                                    break
+                                                elseif isOpponent(myTeam, myCourt, m) and rDist <= 7.5 then
+                                                    local mAnim = readAttr(m, "BaseAnimation")
+                                                    local mAct = readAttr(m, "Action")
+                                                    if isPassAnim(mAnim) and not isShotActionStr(mAct) then
+                                                        oppPasser = e.name
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                                if oppPasser and not mateNear then
+                                    st.isOpponentPass = true
+                                    st.passerName = oppPasser
+                                    st.passReason = "midflight"
+                                end
+                            end
+                        end
+                    end
+
+                    -- Disarm immediately if ball becomes a shot, rebound, or stale
+                    if st.isOpponentPass and (midShot or hitBoard or putback or (now - st.releaseAt > 2.2)) then
+                        st.isOpponentPass = false
+                    end
+
+                    -- Evaluate CPA only on confirmed opponent passes while defense does not hold the ball
+                    local hSpeedSq = st.vx * st.vx + st.vz * st.vz
+                    if st.isOpponentPass and (not teammateHasBall) and st.firedPassId ~= st.passId and st.fitReady and hSpeedSq >= 225 and (now - st.lastMoveAt <= 0.15) then
+                        local evalT = math.min(now, st.lastMoveAt + 0.06)
+                        local tau = evalT - st.fitRefT
+                        local estBx = st.fx + st.vx * tau
+                        local estBy = st.fy + st.vy * tau
+                        local estBz = st.fz + st.vz * tau
+                        local rx = estBx - myPos.X
+                        local rz = estBz - myPos.Z
+                        local curDist = math.sqrt(rx * rx + rz * rz)
+                        if curDist <= 32 and (st.sampleCount >= 3 or curDist <= laneRange + 2.5) then
+                            local rvx = st.vx - myVelX
+                            local rvz = st.vz - myVelZ
+                            local rvSq = rvx * rvx + rvz * rvz
+                            local rawT = (rvSq > 1e-4) and (-(rx * rvx + rz * rvz) / rvSq) or 0
+                            if rawT >= -0.02 then
+                                local tCPA = rawT > 0 and rawT or 0
+                                local cx = rx + rvx * tCPA
+                                local cz = rz + rvz * tCPA
+                                local minHorizDist = math.sqrt(cx * cx + cz * cz)
+                                if minHorizDist <= laneRange and tCPA <= triggerT then
+                                    -- Vertical height check at tCPA (with single floor bounce reflection for bounce passes)
+                                    local predY = estBy + st.vy * tCPA - 0.5 * 20 * tCPA * tCPA
+                                    if st.vy < -4 then
+                                        local dyFloor = estBy - (floorY + BALL_RADIUS)
+                                        local disc = st.vy * st.vy + 2 * GRAVITY * dyFloor
+                                        if disc >= 0 then
+                                            local tFloor = (st.vy + math.sqrt(disc)) / GRAVITY
+                                            if tFloor > 0.01 and tFloor < tCPA then
+                                                local vyHit = st.vy - GRAVITY * tFloor
+                                                local vyAfter = -vyHit * BOUNCE_REST
+                                                local remT = tCPA - tFloor
+                                                predY = (floorY + BALL_RADIUS) + vyAfter * remT - 0.5 * GRAVITY * remT * remT
+                                            end
+                                        end
+                                    end
+                                    if predY >= floorY - 0.5 and predY <= myPos.Y + 4.5 then
+                                        if not bestBall or tCPA < bestBall.tCPA then
+                                            bestBall = {
+                                                st = st,
+                                                tCPA = tCPA,
+                                                minDist = minHorizDist,
+                                                curDist = curDist,
+                                                predY = predY,
+                                                speed = math.sqrt(hSpeedSq),
+                                                nFit = st.sampleCount,
+                                            }
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if not bestBall then return end
+        if teammateHasBall then return end
+        if not isrbxactive() then return end
+        if iskeypressed(82) then return end -- user is already pressing R
+        if bumpStealPressed or passStealPressed then return end
+        if now - lastBumpStealAt < 0.25 then return end
+        if now - lastPassStealAt < Options.PassStealCooldown.Value then return end
+
+        local holdingG = iskeypressed(71) or (readAttr(char, "HoldingG") == true)
+        if Toggles.PassStealRequireGuard.Value and not holdingG then return end
+
+        if readAttr(char, "Debounce") == true then return end
+        if readAttr(char, "Stunned") == true then return end
+        local myAction = readAttr(char, "Action")
+        if myAction ~= nil and myAction ~= "" and myAction ~= "Guarding" and myAction ~= "BlowbyPush" then return end
+
+        local st = bestBall.st
+        st.firedPassId = st.passId
+        lastPassStealAt = now
+
+        passStealPressed = true
+        keypress(82)
+        task.wait(0.03)
+        keyrelease(82)
+        passStealPressed = false
+
+        if Toggles.DebugGreen.Value then
+            print(string.format("[PassSteal] press R passer=%s (%s) dMin=%.2f cur=%.2f tCPA=%.0fms trig=%.0fms spd=%.1f y=%.2f n=%d",
+                tostring(st.passerName), tostring(st.passReason), bestBall.minDist, bestBall.curDist,
+                bestBall.tCPA * 1000, triggerT * 1000, bestBall.speed, bestBall.predY, bestBall.nFit))
+        end
+    end
+
+    task.spawn(function()
+        while running do
+            pcall(stepPassSteal)
+            task.wait(Toggles.AutoPassSteal.Value and 0.004 or 0.20)
+        end
+    end)
+
+    return {
+        unload = function()
+            if passStealPressed then
+                keyrelease(82)
+                passStealPressed = false
+            end
+            cachedBallsFolder = nil
+            cachedBalls = {}
+            currentHolders = {}
+            lastHolder = {}
+            ballState = {}
+            validSet = {}
+        end,
+    }
+end)()
 
 ------------------------------------------------------------------
 -- Rebound Landing Highlight (Calibrated Multi-Bounce + Direction)
@@ -3179,12 +3801,14 @@ Library:OnUnload(function()
     running = false
     Toggles.Green:Set(false)
     Toggles.AutoBumpSteal:Set(false)
+    Toggles.AutoPassSteal:Set(false)
     Toggles.ReboundESP:Set(false)
     if greenInputConn then
         pcall(function() greenInputConn:Disconnect() end)
         greenInputConn = nil
     end
     Rebound.unload()
+    PassSteal.unload()
     clearBumpState()
     if bumpStealPressed then
         keyrelease(82)
