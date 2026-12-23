@@ -83,10 +83,20 @@ Auto:AddSlider("Percent", {
     Tooltip = "Higher = release later, closer to the end of the meter",
 })
 
+Auto:AddSlider("FreeThrowPercent", {
+    Text = "Free Throw %",
+    Default = 94,
+    Min = 50,
+    Max = 100,
+    Rounding = 0,
+    Suffix = "%",
+    Tooltip = "Release % used automatically on slow Free Throws (works even with Auto Ping OFF)",
+})
+
 Auto:AddToggle("AutoPing", {
     Text = "Auto Ping",
     Default = true,
-    Tooltip = "Automatically adjusts release for real ping (even 200-250ms) and meter speed (including slow Free Throws)",
+    Tooltip = "Keeps exact Release % on normal ping (<=50ms); automatically lowers release on higher ping (100-250ms)",
 })
 
 Auto:AddSlider("PingCompensator", {
@@ -283,9 +293,10 @@ local Meter = {
     cachedGuis = {},
 }
 
-local AUTO_PING_REF_RATE = 2.45 -- normal jumpshot normalized fill rate (spans/sec)
-local AUTO_PING_REF_MS = 41     -- baseline server RTT where 86% lands on green
-local AUTO_PING_SCALE = 0.95    -- RTT compensation factor (accounts for Data Ping framing)
+local AUTO_PING_REF_RATE = 2.35  -- normal jumpshot normalized fill rate (spans/sec)
+local AUTO_PING_DEADZONE_MS = 50 -- ping <= 50ms stays locked to exact Release % / Free Throw % (zero jitter)
+local AUTO_PING_SCALE = 1.00     -- RTT compensation factor above the normal-ping deadzone
+local FREE_THROW_MAX_RATE = 1.45 -- normalized fill rate (spans/sec) below which a shot is treated as a Free Throw
 
 local Players = game:GetService("Players")
 local Workspace = game.Workspace
@@ -730,33 +741,109 @@ local function pingMs()
     return v
 end
 
-local function autoPingLeadSec(ping)
-    local baseLead = (1 - Options.Percent.Value / 100) / AUTO_PING_REF_RATE - AUTO_PING_SCALE * (AUTO_PING_REF_MS / 1000)
-    return math.max(0, AUTO_PING_SCALE * (ping / 1000) + baseLead)
+local PingTracker = {
+    samples = {},
+    sorted = {},
+    idx = 0,
+    count = 0,
+    lastAt = 0,
+    value = 0,
+}
+
+local function smoothPingMs(now)
+    now = now or tick()
+    if PingTracker.count > 0 and (now - PingTracker.lastAt) < 0.25 then
+        return PingTracker.value
+    end
+    PingTracker.lastAt = now
+    local raw = pingMs()
+    if raw <= 0 then
+        return PingTracker.count > 0 and PingTracker.value or 0
+    end
+    PingTracker.idx = (PingTracker.idx % 9) + 1
+    PingTracker.samples[PingTracker.idx] = raw
+    if PingTracker.count < 9 then PingTracker.count = PingTracker.count + 1 end
+    local n = PingTracker.count
+    local sorted = PingTracker.sorted
+    for i = 1, n do sorted[i] = PingTracker.samples[i] end
+    for i = 2, n do
+        local key = sorted[i]
+        local j = i - 1
+        while j >= 1 and sorted[j] > key do
+            sorted[j + 1] = sorted[j]
+            j = j - 1
+        end
+        sorted[j + 1] = key
+    end
+    PingTracker.value = sorted[math.floor((n + 1) / 2)]
+    return PingTracker.value
 end
 
-local function releaseThreshold(p, profile)
+local function isFreeThrowChar(char)
+    if not char then return false end
+    local action = readAttr(char, "Action")
+    if type(action) == "string" and string.find(string.lower(action), "freethrow", 1, true) then
+        return true
+    end
+    local anim = readAttr(char, "BaseAnimation")
+    if type(anim) == "string" and string.find(string.lower(anim), "freethrow", 1, true) then
+        return true
+    end
+    return false
+end
+
+local function extraPingLeadSec(ping)
+    if type(ping) ~= "number" or ping <= AUTO_PING_DEADZONE_MS then return 0 end
+    return AUTO_PING_SCALE * (ping - AUTO_PING_DEADZONE_MS) / 1000
+end
+
+local function releaseThreshold(ping, profile, isFreeThrow)
     local prof = profile or Meter.defaultProfile
-    local pct = Options.Percent.Value / 100
-    if Toggles.AutoPing.Value then
-        -- Fallback estimate before live OLS velocity is measured
-        local span = math.abs(prof.peak - prof.start)
-        local targetPeak = prof.peak - span * (Options.PingCompensator.Value / 100)
-        local thresh = targetPeak - (AUTO_PING_REF_RATE * span) * autoPingLeadSec(p)
+    local span = math.abs(prof.peak - prof.start)
+    local basePct = (isFreeThrow and Options.FreeThrowPercent.Value or Options.Percent.Value) / 100
+    if not Toggles.AutoPing.Value then
+        return prof.start + span * basePct
+    end
+    local targetPct = basePct - (Options.PingCompensator.Value / 100)
+    local extraSec = extraPingLeadSec(ping)
+    local rate = isFreeThrow and 1.05 or AUTO_PING_REF_RATE
+    local thresh = prof.start + span * (targetPct - rate * extraSec)
+    local minT = prof.start + span * 0.08
+    local maxT = prof.peak - span * 0.01
+    if thresh < minT then return minT end
+    if thresh > maxT then return maxT end
+    return thresh
+end
+
+local function computeAutoThreshold(s)
+    local prof = s.profile
+    local span = s.span
+    local basePct = (s.isFreeThrow and Options.FreeThrowPercent.Value or Options.Percent.Value) / 100
+    if not Toggles.AutoPing.Value then
+        return prof.start + span * basePct
+    end
+    local targetPct = basePct - (Options.PingCompensator.Value / 100)
+    local extraSec = s.extraPingSec or 0
+    if extraSec <= 0 then
+        local thresh = prof.start + span * targetPct
         local minT = prof.start + span * 0.08
         local maxT = prof.peak - span * 0.01
         if thresh < minT then return minT end
         if thresh > maxT then return maxT end
         return thresh
     end
-    return prof.start + (prof.peak - prof.start) * pct
-end
-
-local function computeAutoThreshold(s)
-    local prof = s.profile
-    local span = s.span
-    local targetPeak = prof.peak - span * (Options.PingCompensator.Value / 100)
-    local thresh = targetPeak - s.olsVel * autoPingLeadSec(s.ping)
+    local normRate
+    if s.olsReady and span > 1e-5 then
+        local rawNorm = s.olsVel / span
+        if s.isFreeThrow then
+            normRate = math.max(0.75, math.min(1.40, rawNorm))
+        else
+            normRate = math.max(1.85, math.min(2.85, 0.60 * rawNorm + 0.40 * AUTO_PING_REF_RATE))
+        end
+    else
+        normRate = s.isFreeThrow and 1.05 or AUTO_PING_REF_RATE
+    end
+    local thresh = prof.start + span * (targetPct - normRate * extraSec)
     local minT = prof.start + span * 0.08
     local maxT = prof.peak - span * 0.01
     if thresh < minT then return minT end
@@ -875,17 +962,22 @@ local function beginSession(key)
     if session then return end -- genuine shot already charging, or same press seen twice
     local now = tick()
     local ch, _, atts = liveCharAndRoot(now)
-    local ping = pingMs()
+    local ping = smoothPingMs(now)
     local activeName = findActiveMeter(ch)
     local profile = (activeName and Meter.profiles[activeName]) or Meter.defaultProfile
+    local isFT = isFreeThrowChar(ch)
+    local extraSec = Toggles.AutoPing.Value and extraPingLeadSec(ping) or 0
     if Toggles.DebugGreen.Value then
-        print(string.format("[Green] session start key=%d meter=%s ping=%.0fms", key, activeName or "None", ping))
+        print(string.format("[Green] session start key=%d meter=%s ping=%.0fms ft=%s", key, activeName or "None", ping, tostring(isFT)))
     end
     session = {
         key = key,
         char = ch,
         atts = atts,
         ping = ping,
+        extraPingSec = extraSec,
+        isFreeThrow = isFT,
+        lastFtCheckAt = now,
         meterName = activeName,
         profile = profile,
         lastMeterCheckAt = now,
@@ -908,7 +1000,7 @@ local function beginSession(key)
         olsVel = 0,
         olsReady = false,
         velocity = 0,
-        threshold = releaseThreshold(ping, profile),
+        threshold = releaseThreshold(ping, profile, isFT),
         span = math.abs(profile.peak - profile.start),
     }
 end
@@ -935,11 +1027,22 @@ local function stepSession()
             local prof = Meter.profiles[activeName] or Meter.defaultProfile
             if prof ~= s.profile then
                 s.profile = prof
-                s.threshold = releaseThreshold(s.ping, prof)
+                s.threshold = releaseThreshold(s.ping, prof, s.isFreeThrow)
                 s.span = math.abs(prof.peak - prof.start)
             end
             if Toggles.DebugGreen.Value then
                 print(string.format("[Green] active meter=%s threshold=%.4f", activeName, s.threshold))
+            end
+        end
+    end
+
+    if not s.isFreeThrow and now - s.lastFtCheckAt >= 0.015 then
+        s.lastFtCheckAt = now
+        if isFreeThrowChar(s.char) then
+            s.isFreeThrow = true
+            s.threshold = computeAutoThreshold(s)
+            if Toggles.DebugGreen.Value then
+                print(string.format("[Green] FreeThrow detected (attr) threshold=%.4f", s.threshold))
             end
         end
     end
@@ -971,7 +1074,7 @@ local function stepSession()
         end
         if inferred and inferred ~= s.profile then
             s.profile = inferred
-            s.threshold = releaseThreshold(s.ping, inferred)
+            s.threshold = releaseThreshold(s.ping, inferred, s.isFreeThrow)
             s.span = math.abs(inferred.peak - inferred.start)
         end
     end
@@ -1027,7 +1130,7 @@ local function stepSession()
                 s.rampSTT = s.rampSTT + t * t
                 s.rampSTP = s.rampSTP + t * p
                 local denom = s.rampN * s.rampSTT - s.rampST * s.rampST
-                if s.rampN >= 3 and t >= 0.045 and denom > 1e-7 then
+                if s.rampN >= 4 and t >= 0.065 and denom > 1e-7 then
                     local slope = (s.rampN * s.rampSTP - s.rampST * s.rampSP) / denom
                     if slope > 0 then
                         s.olsVel = math.max(s.span * 0.25, math.min(s.span * 5.0, slope))
@@ -1047,7 +1150,17 @@ local function stepSession()
         end
     end
 
-    if Toggles.AutoPing.Value and s.olsReady then
+    if not s.isFreeThrow and s.olsReady and s.rampStartAt and s.rampN >= 5 and (now - s.rampStartAt) >= 0.16 then
+        if (s.olsVel / s.span) <= FREE_THROW_MAX_RATE then
+            s.isFreeThrow = true
+            s.threshold = computeAutoThreshold(s)
+            if Toggles.DebugGreen.Value then
+                print(string.format("[Green] FreeThrow detected (slow rate=%.2f/s) threshold=%.4f", s.olsVel / s.span, s.threshold))
+            end
+        end
+    end
+
+    if Toggles.AutoPing.Value and s.olsReady and s.extraPingSec > 0 then
         s.threshold = computeAutoThreshold(s)
     end
     if p < s.threshold then s.sawBelow = true end
@@ -1068,7 +1181,8 @@ local function stepSession()
             projected = p + span * 0.12
         end
 
-        local canAutoRelease = (not Toggles.AutoPing.Value) or s.olsReady or (p >= s.profile.peak - span * 0.04)
+        local needOls = Toggles.AutoPing.Value and (s.extraPingSec > 0)
+        local canAutoRelease = (not needOls) or s.olsReady or (p >= s.profile.peak - span * 0.04)
         local crossed = canAutoRelease and (p >= s.threshold)
         local willCross = canAutoRelease and ascending and (projected >= s.threshold)
 
@@ -1078,8 +1192,8 @@ local function stepSession()
             keyrelease(s.key)
             if Toggles.DebugGreen.Value then
                 local pct = (s.threshold - s.profile.start) / span * 100
-                print(string.format("[Green] release meter=%s rot=%d ping=%.0fms p=%.4f projected=%.4f threshold=%.4f (%.0f%%) v=%.2f late=%.0fms",
-                    s.meterName or "None", rot, s.ping, p, projected, s.threshold, pct, vel, quietFor * 1000))
+                print(string.format("[Green] release meter=%s rot=%d ping=%.0fms ft=%s p=%.4f projected=%.4f threshold=%.4f (%.0f%%) v=%.2f late=%.0fms",
+                    s.meterName or "None", rot, s.ping, tostring(s.isFreeThrow), p, projected, s.threshold, pct, vel, quietFor * 1000))
             end
             endSession()
             return
@@ -1116,6 +1230,7 @@ task.spawn(function()
         -- ever release once the meter is genuinely moving, so starting
         -- one while unfocused is harmless.
         local enabled = Toggles.Green.Value
+        if enabled then smoothPingMs(tick()) end
         for i = 1, #GREEN_KEYS do
             local key = GREEN_KEYS[i]
             local physical = iskeypressed(key)
@@ -3826,6 +3941,12 @@ Library:OnUnload(function()
     cachedLocalAtts = nil
     cachedChars = {}
     charCache = {}
+    PingTracker.samples = {}
+    PingTracker.sorted = {}
+    PingTracker.idx = 0
+    PingTracker.count = 0
+    PingTracker.lastAt = 0
+    PingTracker.value = 0
 end)
 
 EssentialsManager:SetLibrary(Library)
