@@ -305,7 +305,7 @@ local Meter = {
 
 local AUTO_PING_REF_RATE = 2.35  -- normal jumpshot normalized fill rate (spans/sec)
 local AUTO_PING_ACTIVE_MS = 100  -- only adapt Auto Ping when smoothed ping > 100ms (<= 100ms stays locked to Release % / Free Throw %)
-local AUTO_PING_BASE_MS = 50     -- normal-server baseline RTT subtracted once active (> 100ms) so 200-250ms hits ~50% / ~39%
+local AUTO_PING_BASE_MS = 45     -- exact baseline RTT (45ms) so Release% - v*(ping - 45ms) lands server meter at ~98.9% for any ping > 100ms
 local AUTO_PING_SCALE = 1.00     -- RTT compensation factor above the normal-ping deadzone
 local FREE_THROW_MAX_RATE = 1.45 -- normalized fill rate (spans/sec) below which a shot is treated as a Free Throw
 
@@ -848,8 +848,10 @@ local function computeAutoThreshold(s)
         local rawNorm = s.olsVel / span
         if s.isFreeThrow then
             normRate = math.max(0.75, math.min(1.40, rawNorm))
+        elseif s.rampN >= 5 and s.rampStartAt and s.lastChangeAt and (s.lastChangeAt - s.rampStartAt) >= 0.11 then
+            normRate = math.max(2.05, math.min(2.65, 0.25 * rawNorm + 0.75 * AUTO_PING_REF_RATE))
         else
-            normRate = math.max(1.85, math.min(2.85, 0.60 * rawNorm + 0.40 * AUTO_PING_REF_RATE))
+            normRate = AUTO_PING_REF_RATE
         end
     else
         normRate = s.isFreeThrow and 1.05 or AUTO_PING_REF_RATE
@@ -1184,7 +1186,7 @@ local function stepSession()
         -- looking at is already up to one step old. Extrapolate by the
         -- measured velocity before deciding, which removes the
         -- systematic lateness a low-FPS machine would otherwise have.
-        local vel = s.olsReady and s.olsVel or s.velocity
+        local vel = s.olsReady and s.olsVel or math.max(0, math.min(span * 3.5, s.velocity))
         local ascending = vel > 0
         local horizon = math.min(quietFor, 0.06) + math.min(sampleInterval, 0.05) * 0.5 + Options.ReleaseLead.Value / 1000
         local projected = p + vel * horizon
@@ -1193,7 +1195,7 @@ local function stepSession()
         end
 
         local needOls = Toggles.AutoPing.Value and (s.extraPingSec > 0)
-        local canAutoRelease = (not needOls) or s.olsReady or (p >= s.profile.peak - span * 0.04)
+        local canAutoRelease = (not needOls) or s.sawBelow or s.olsReady or (p >= s.profile.peak - span * 0.04)
         local crossed = canAutoRelease and (p >= s.threshold)
         local willCross = canAutoRelease and ascending and (projected >= s.threshold)
 
